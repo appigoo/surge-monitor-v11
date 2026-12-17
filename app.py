@@ -128,6 +128,7 @@ import os
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import requests
+import re
 from itertools import combinations
 import time
 import traceback
@@ -159,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 三山","📉 上升三空","📉 黑三兵","📉 下降三法",
     "📉 High<Low","📉 MACD賣出","📉 EMA賣出","📉 價格趨勢賣出","📉 價格趨勢賣出(量)",
     "📉 價格趨勢賣出(量%)","📉 普通跳空(下)","📉 突破跳空(下)","📉 持續跳空(下)",
     "📉 連續向下賣出","📉 SMA50下降趨勢","📉 SMA50_200下降趨勢",
@@ -209,6 +211,8 @@ def send_telegram_alert(msg: str, ticker: str = None) -> tuple:
         return False, "Telegram 未設定（請在 secrets.toml 中設定 BOT_TOKEN 和 CHAT_ID）"
     try:
         url     = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        # HTML 模式下「High<Low」會令 Telegram 拒收整條訊息：只保留合法標籤，其餘 < 轉義
+        msg = re.sub(r"<(?!/?(?:b|i|u|s|a|code|pre)[ >])", "&lt;", msg)
         payload = {
             "chat_id":                  CHAT_ID,
             "text":                     msg,
@@ -702,6 +706,10 @@ def _enrich_data(df: pd.DataFrame, params: dict, mfi_win: int,
 
     df["MACD"], df["Signal_Line"], df["Histogram"] = calculate_macd(df)
     df["RSI"] = calculate_rsi(df)
+    _pc = df["Close"].shift(1)
+    df["ATR14"] = pd.concat([df["High"] - df["Low"], (df["High"] - _pc).abs(),
+                             (df["Low"] - _pc).abs()], axis=1).max(axis=1) \
+                    .ewm(alpha=1/14, min_periods=14, adjust=False).mean()
     for span, name in [(5, "EMA5"), (10, "EMA10"), (30, "EMA30"), (40, "EMA40")]:
         df[name] = df["Close"].ewm(span=span, adjust=False).mean()
     df["SMA50"]  = df["Close"].rolling(50).mean()
@@ -1342,6 +1350,101 @@ def _prev(data, col, idx, n=1):
     return data[col].iloc[i]
 
 
+def _sakata_signals(data, idx) -> list:
+    """
+    酒田五法信號。只使用第 idx 根及之前的數據（無前瞻偏差）。
+      三山：三個相近高點後收市跌破頸線 → 看跌
+      三川：三重底／頭肩底後收市升破頸線 → 看漲
+      三空：8 根內三個向上缺口且首個未回補 → 看跌；向下三空 → 看漲
+      三兵：紅三兵 → 看漲；黑三兵 → 看跌（僅在形成首日觸發）
+      三法：上升三法 → 看漲；下降三法 → 看跌
+    """
+    out = []
+    O, H, L, C = (data[c].to_numpy(dtype=float) for c in ("Open", "High", "Low", "Close"))
+
+    # ── 三山 / 三川 ──（轉折點需左右各 2 根確認）
+    start = max(2, idx - 60)
+
+    def pivots(arr, pick):
+        found = []
+        for i in range(start, idx - 2):
+            if arr[i] == pick(arr[i-2:i+3]) and (not found or i - found[-1] > 2):
+                found.append(i)
+        return found[-3:]
+
+    peaks = pivots(H, np.max)
+    if len(peaks) == 3:
+        a, b, c = peaks
+        top = H[peaks]
+        neck = L[a:c+1].min()
+        if ((top.max() - top.min()) / top.max() <= 0.03
+                and (top.min() - neck) / top.min() >= 0.03          # 回落幅度足夠才算「山」
+                and C[idx] < neck and C[c+1:idx].min() >= neck):    # 首次跌破頸線
+            out.append("📉 三山")
+
+    troughs = pivots(L, np.min)
+    if len(troughs) == 3:
+        a, b, c = troughs
+        l1, l2, l3 = L[a], L[b], L[c]
+        neck = H[a:c+1].max()
+        triple = (max(l1, l2, l3) - min(l1, l2, l3)) / min(l1, l2, l3) <= 0.03
+        head_shoulders = l2 < min(l1, l3) and abs(l1 - l3) / min(l1, l3) <= 0.03
+        if ((triple or head_shoulders)
+                and (neck - max(l1, l3)) / max(l1, l3) >= 0.03
+                and C[idx] > neck and C[c+1:idx].max() <= neck):
+            out.append("📈 三川")
+
+    # ── 三空 ──（缺口 = 兩根 K 線的高低完全不重疊）
+    if idx >= 3:
+        lo_i = max(1, idx - 7)
+        ups = [i for i in range(lo_i, idx+1) if L[i] > H[i-1]]
+        dns = [i for i in range(lo_i, idx+1) if H[i] < L[i-1]]
+        if len(ups) == 3 and ups[-1] == idx and not dns and L[ups[0]:idx+1].min() > H[ups[0]-1]:
+            out.append("📉 上升三空")
+        if len(dns) == 3 and dns[-1] == idx and not ups and H[dns[0]:idx+1].max() < L[dns[0]-1]:
+            out.append("📈 下跌三空")
+
+    atr = data["ATR14"].iloc[idx-1] if idx > 0 and "ATR14" in data.columns else np.nan
+    if pd.isna(atr) or atr <= 0:
+        return out
+    body = C - O
+
+    # ── 三兵 ──
+    def soldiers(end, sign):
+        if end < 2:
+            return False
+        for i in range(end-2, end+1):
+            if not (0.25 * atr <= sign * body[i] <= 1.2 * atr):   # 穩健的小至中型實體
+                return False
+            if (H[i] - L[i]) <= 0 or abs(body[i]) / (H[i] - L[i]) < 0.5:
+                return False
+        for i in range(end-1, end+1):
+            if not (sign * (C[i] - C[i-1]) > 0                     # 收市逐步推進
+                    and min(O[i-1], C[i-1]) <= O[i] <= max(O[i-1], C[i-1])):
+                return False                                       # 開在前一實體內
+        return True
+
+    if soldiers(idx, 1) and not soldiers(idx-1, 1):
+        out.append("📈 紅三兵")
+    if soldiers(idx, -1) and not soldiers(idx-1, -1):
+        out.append("📉 黑三兵")
+
+    # ── 三法 ──（長K + 三根小K困在長K範圍內 + 同向長K突破）
+    if idx >= 15:
+        f = idx - 4
+        mid = range(f+1, idx)
+        for sign, name in ((1, "📈 上升三法"), (-1, "📉 下降三法")):
+            trend = sign * (C[f-1] - C[f-11:f-1].mean()) > 0       # 原有大趨勢
+            long1 = sign * body[f] >= 0.8 * atr
+            rest  = all(abs(body[i]) <= 0.5 * abs(body[f]) and H[i] <= H[f] and L[i] >= L[f]
+                        for i in mid)
+            pull  = sign * (C[idx-1] - C[f]) < 0                   # 中段確有回調
+            brk   = sign * body[idx] >= 0.8 * atr and sign * (C[idx] - C[f]) > 0
+            if trend and long1 and rest and pull and brk:
+                out.append(name)
+    return out
+
+
 def _mark_one(row, idx, data, p):
     sigs = []
     macd = row["MACD"]
@@ -1626,6 +1729,9 @@ def _mark_one(row, idx, data, p):
             if ef > es and ef_p <= es_p:  sigs.append("📉 VIX上升趨勢賣出")
             elif ef < es and ef_p >= es_p: sigs.append("📈 VIX下降趨勢買入")
 
+    # ── 酒田五法 ──
+    sigs.extend(_sakata_signals(data, idx))
+
     return ", ".join(sigs) if sigs else ""
 
 
@@ -1740,6 +1846,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 三川","📈 下跌三空","📈 紅三兵","📈 上升三法",
     "📈 Low>High","📈 HIGH_N_HIGH","📈 BreakOut_5K","📈 MACD買入","📈 EMA買入",
     "📈 價格趨勢買入","📈 價格趨勢買入(量)","📈 價格趨勢買入(量%)",
     "📈 普通跳空(上)","📈 突破跳空(上)","📈 持續跳空(上)","📈 衰竭跳空(下)",
@@ -2034,42 +2141,6 @@ if "app_running" not in st.session_state:
 if "last_refresh" not in st.session_state:
     st.session_state["last_refresh"] = 0.0
 
-@st.cache_resource
-def _keep_system_awake() -> bool:
-    """
-    監控啟動後阻止電腦「閒置休眠」，直到 Streamlit 程式關閉為止。
-    整個程式只執行一次。只對執行本程式的電腦有效；
-    合上筆電蓋、手動休眠、電量耗盡仍會停止。
-    """
-    import sys, subprocess, threading
-    try:
-        if sys.platform == "win32":
-            import ctypes
-            ok, ready = [], threading.Event()
-
-            def _hold():
-                # ES_CONTINUOUS | ES_SYSTEM_REQUIRED；狀態隨執行緒存在，故執行緒不可結束
-                ok.append(ctypes.windll.kernel32.SetThreadExecutionState(0x80000001) != 0)
-                ready.set()
-                threading.Event().wait()
-
-            threading.Thread(target=_hold, daemon=True).start()
-            ready.wait(5)
-            return bool(ok and ok[0])
-
-        pid = str(os.getpid())
-        if sys.platform == "darwin":
-            cmd = ["caffeinate", "-i", "-s", "-w", pid]
-        else:
-            cmd = ["systemd-inhibit", "--what=sleep:idle", "--why=stock monitor",
-                   "tail", f"--pid={pid}", "-f", "/dev/null"]
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.5)
-        return proc.poll() is None   # 指令立即退出 = 沒有成功
-    except Exception:
-        return False
-
-
 col_btn1, col_btn2, col_status = st.columns([1, 1, 4])
 
 with col_btn1:
@@ -2092,10 +2163,6 @@ with col_btn2:
 with col_status:
     if st.session_state["app_running"]:
         st.success(f"🟢 監控運行中　｜　每 **{REFRESH_INTERVAL}** 秒自動刷新", icon="📡")
-        if _keep_system_awake():
-            st.caption("☕ 已阻止執行本程式的電腦閒置休眠（請勿合上筆電蓋或關閉此分頁）")
-        else:
-            st.warning("未能阻止電腦休眠，請在系統電源設定中關閉自動休眠", icon="⚠️")
     else:
         st.warning("⏸️ 已停止，調好參數後按啟動", icon="⚙️")
 
