@@ -505,7 +505,10 @@ def _build_signal_prompt(ticker: str) -> str:
         if df is not None and not df.empty:
             for _, r in df.head(2).iterrows():
                 bt_top3_lines.append(
-                    f"  [{dim}] {r['信號組合']} | "
+                    f"  [{dim}] {r['信號組合']}"
+                    + (f" ＋成交量{r['成交量標記']}" if str(r.get('成交量標記','—')) not in ('—','nan') else "")
+                    + (f" ＋K線{r['K線形態']}" if str(r.get('K線形態','—')) not in ('—','nan') else "")
+                    + f" | "
                     f"勝率{r['勝率(%)']}% | 出現{r['出現次數']}次 | "
                     f"均盈虧{r.get('平均盈虧(%)', 'N/A')}%"
                 )
