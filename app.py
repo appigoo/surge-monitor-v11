@@ -2863,6 +2863,10 @@ for tab_idx, ticker in enumerate(selected_tickers):
             data["_next_up"]  = data["Close"].shift(-1) > data["Close"]
             data["_next_dn"]  = data["Close"].shift(-1) < data["Close"]
             sr_rows = []
+            # 基準勝率：同一數據中「任意一根 K 線之後下一根收高／收低」的比例
+            _valid_next = data["Close"].shift(-1).notna()
+            _base_up = float(data.loc[_valid_next, "_next_up"].mean() * 100) if _valid_next.any() else 0.0
+            _base_dn = float(data.loc[_valid_next, "_next_dn"].mean() * 100) if _valid_next.any() else 0.0
             all_sigs_found = set()
             for marks in data["異動標記"].dropna():
                 for s in str(marks).split(", "):
@@ -2882,11 +2886,18 @@ for tab_idx, ticker in enumerate(selected_tickers):
                 else:
                     ok = sub["_next_up"].sum(); dir_ = "做多"
                 wr = ok / n * 100
-                sr_rows.append({"信號":sig,"方向":dir_,"勝率(%)":f"{wr:.1f}%","次數":n})
+                _bs = _base_dn if dir_ == "做空" else _base_up
+                sr_rows.append({"信號":sig,"方向":dir_,"勝率(%)":round(wr, 1),
+                                "基準(%)":round(_bs, 1),"超額(pp)":round(wr - _bs, 1),"次數":n})
             if sr_rows:
                 sr_df = pd.DataFrame(sr_rows).sort_values("勝率(%)", ascending=False)
+                st.caption("勝率 = 下一根收市方向正確的比例；基準 = 不論信號，同方向的平均比例；"
+                           "次數少於 30 的勝率誤差很大，請勿單獨依賴。")
                 st.dataframe(sr_df, use_container_width=True,
-                             column_config={"信號": st.column_config.TextColumn(width="large")})
+                             column_config={"信號": st.column_config.TextColumn(width="large"),
+                                            "勝率(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                                            "基準(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                                            "超額(pp)": st.column_config.NumberColumn(format="%+.1f")})
 
             # ── History table ─────────────────────────────────────────────────
             st.subheader(f"📋 {ticker} 歷史資料（最近 20 筆）")
