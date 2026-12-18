@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 跌破前低","📉 跌破前低確認",
     "📉 三山","📉 上升三空","📉 黑三兵","📉 下降三法",
     "📉 High<Low","📉 MACD賣出","📉 EMA賣出","📉 價格趨勢賣出","📉 價格趨勢賣出(量)",
     "📉 價格趨勢賣出(量%)","📉 普通跳空(下)","📉 突破跳空(下)","📉 持續跳空(下)",
@@ -1448,6 +1449,52 @@ def _sakata_signals(data, idx) -> list:
     return out
 
 
+def _swing_break(H, L, idx, up):
+    """
+    突破交易：價格「首次」突破前一個已確認的波段高點（up=True）或低點（up=False）。
+    波段高低點 = 左右各 2 根確認的轉折，回看 60 根；只用 idx 及之前的數據。
+    回傳被突破的價位，否則回傳 None。
+    """
+    if idx < 6:
+        return None
+    arr = H if up else L
+    for i in range(idx - 3, max(1, idx - 60), -1):      # 由近到遠找最近的波段點
+        win = arr[i-2:i+3]
+        if len(win) == 5 and arr[i] == (win.max() if up else win.min()):
+            level = arr[i]
+            if up:
+                broke_now  = H[idx] > level
+                broke_prev = i + 1 <= idx - 1 and H[i+1:idx].max() > level
+            else:
+                broke_now  = L[idx] < level
+                broke_prev = i + 1 <= idx - 1 and L[i+1:idx].min() < level
+            return level if broke_now and not broke_prev else None
+    return None
+
+
+def _breakout_signals(data, idx) -> list:
+    """
+    突破交易信號（順勢）：
+      突破前高 → 看漲；跌破前低 → 看跌（首次突破當根即觸發）
+      …確認：為避開假突破，突破的下一根 K 線收市仍站在突破位外，
+             且收市比突破當根更進一步，才觸發。
+    """
+    out = []
+    H, L, C = (data[c].to_numpy(dtype=float) for c in ("High", "Low", "Close"))
+    if _swing_break(H, L, idx, True) is not None:
+        out.append("📈 突破前高")
+    if _swing_break(H, L, idx, False) is not None:
+        out.append("📉 跌破前低")
+    if idx >= 7:
+        lv = _swing_break(H, L, idx - 1, True)
+        if lv is not None and C[idx] > lv and C[idx] > C[idx-1]:
+            out.append("📈 突破前高確認")
+        lv = _swing_break(H, L, idx - 1, False)
+        if lv is not None and C[idx] < lv and C[idx] < C[idx-1]:
+            out.append("📉 跌破前低確認")
+    return out
+
+
 def _mark_one(row, idx, data, p):
     sigs = []
     macd = row["MACD"]
@@ -1734,6 +1781,8 @@ def _mark_one(row, idx, data, p):
 
     # ── 酒田五法 ──
     sigs.extend(_sakata_signals(data, idx))
+    # ── 突破交易 ──
+    sigs.extend(_breakout_signals(data, idx))
 
     return ", ".join(sigs) if sigs else ""
 
@@ -1849,6 +1898,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 突破前高","📈 突破前高確認",
     "📈 三川","📈 下跌三空","📈 紅三兵","📈 上升三法",
     "📈 Low>High","📈 HIGH_N_HIGH","📈 BreakOut_5K","📈 MACD買入","📈 EMA買入",
     "📈 價格趨勢買入","📈 價格趨勢買入(量)","📈 價格趨勢買入(量%)",
