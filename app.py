@@ -920,11 +920,12 @@ def _calc_wr(sub_next_up: "np.ndarray", is_sell: bool) -> float:
     """
     Helper: compute win rate from a boolean array of next-bar direction.
     """
+    # FIX: 傳入的已是「獲勝」布林陣列（做多=下一根收高，做空=下一根收低）。
+    # 原本做空用 1 - 上升比例，會把「收市持平」也算成贏，與做多不對稱。
     n = len(sub_next_up)
     if n == 0:
         return 0.0
-    mean_up = float(np.asarray(sub_next_up, dtype=float).mean())
-    return (1 - mean_up) * 100 if is_sell else mean_up * 100
+    return float(np.asarray(sub_next_up, dtype=float).mean()) * 100
 
 
 def _calc_avg_pnl(close_arr: "np.ndarray", next_close_arr: "np.ndarray",
@@ -998,7 +999,7 @@ def _prefilter_signals(all_s: list, sig_index: dict,
 # ─────────────────────────────────────────────────────────────────────────────
 class _BtCtx:
     """回測共用預計算物件，由 _build_bt_ctx 建立，傳入三個維度函數。"""
-    __slots__ = ("close_arr","next_close_arr","next_up","valid",
+    __slots__ = ("close_arr","next_close_arr","next_up","next_dn","valid",
                  "all_s","sig_index","onehot","cand_s")
 
 
@@ -1010,6 +1011,7 @@ def _build_bt_ctx(df: "pd.DataFrame", min_occ: int) -> "_BtCtx":
     ctx.close_arr      = df["Close"].to_numpy()
     ctx.next_close_arr = df["Close"].shift(-1).to_numpy()
     ctx.next_up        = (ctx.next_close_arr > ctx.close_arr)
+    ctx.next_dn        = (ctx.next_close_arr < ctx.close_arr)
     ctx.valid          = ~np.isnan(ctx.next_close_arr)   # FIX BUG-02
     ctx.all_s, ctx.sig_index, ctx.onehot = _build_onehot(df)
     ctx.cand_s = _prefilter_signals(
@@ -1044,7 +1046,7 @@ def _base_signal_combos(df: "pd.DataFrame", min_combo: int, max_combo: int,
                 "成交量標記":  "—",
                 "K線形態":     "—",
                 "信號數量":    r,
-                "勝率(%)":     round(_calc_wr(ctx.next_up[mask], is_sell), 1),
+                "勝率(%)":     round(_calc_wr((ctx.next_dn if is_sell else ctx.next_up)[mask], is_sell), 1),
                 "平均盈虧(%)": _calc_avg_pnl(ctx.close_arr, ctx.next_close_arr, mask, is_sell),
                 "出現次數":    n_hit,
                 "方向":        "做空" if is_sell else "做多",
@@ -1090,7 +1092,7 @@ def _signal_x_volume_combos(df: "pd.DataFrame", min_combo: int, max_combo: int,
                     "成交量標記":  vol_label,
                     "K線形態":     "—",
                     "信號數量":    r,
-                    "勝率(%)":     round(_calc_wr(ctx.next_up[mask], is_sell), 1),
+                    "勝率(%)":     round(_calc_wr((ctx.next_dn if is_sell else ctx.next_up)[mask], is_sell), 1),
                     "平均盈虧(%)": _calc_avg_pnl(ctx.close_arr, ctx.next_close_arr, mask, is_sell),
                     "出現次數":    n_hit,
                     "方向":        "做空" if is_sell else "做多",
@@ -1137,7 +1139,7 @@ def _signal_x_kline_combos(df: "pd.DataFrame", min_combo: int, max_combo: int,
                     "成交量標記":  "—",
                     "K線形態":     kl,
                     "信號數量":    r,
-                    "勝率(%)":     round(_calc_wr(ctx.next_up[mask], is_sell), 1),
+                    "勝率(%)":     round(_calc_wr((ctx.next_dn if is_sell else ctx.next_up)[mask], is_sell), 1),
                     "平均盈虧(%)": _calc_avg_pnl(ctx.close_arr, ctx.next_close_arr, mask, is_sell),
                     "出現次數":    n_hit,
                     "方向":        "做空" if is_sell else "做多",
@@ -2864,12 +2866,14 @@ for tab_idx, ticker in enumerate(selected_tickers):
             all_sigs_found = set()
             for marks in data["異動標記"].dropna():
                 for s in str(marks).split(", "):
-                    if s.strip():
+                    if s.strip() and "🔥" not in s:   # 🔥 名稱帶動態數字且無方向，不單獨統計
                         all_sigs_found.add(s.strip())
             for sig in sorted(all_sigs_found):
                 sub = data[data["異動標記"].fillna("").apply(lambda m: sig in str(m).split(", "))]
                 # FIX BUG-02: 排除最後一根（shift(-1) NaN）
-                sub = sub[sub["Close"].shift(-1).notna()] if len(sub) > 0 else sub
+                # FIX: 必須用整份數據判斷「有無下一根」；原本在 sub 內 shift，
+                # 會誤刪最近一個信號，而真正的最後一根卻保留（記為失敗）
+                sub = sub[data["Close"].shift(-1).reindex(sub.index).notna()] if len(sub) > 0 else sub
                 n   = len(sub)
                 if n == 0:
                     continue
