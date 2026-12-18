@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 擊破大關","📉 攻上大關失守",
     "📉 跌破前低","📉 跌破前低確認",
     "📉 三山","📉 上升三空","📉 黑三兵","📉 下降三法",
     "📉 High<Low","📉 MACD賣出","📉 EMA賣出","📉 價格趨勢賣出","📉 價格趨勢賣出(量)",
@@ -1497,6 +1498,55 @@ def _breakout_signals(data, idx) -> list:
     return out
 
 
+def _round_cross(H, L, C, j, up):
+    """
+    整數大關穿越（只用 j 及之前的數據）。
+    大關 = 現價數量級的 0.5 倍整數倍（如 90 → 每 5；363 → 每 50；1,200 → 每 500）。
+    up=True ：收市由大關下方升到大關上方，且該大關過去至少 2 次「衝高不過、收在下方」（壓力）
+    up=False：收市由大關上方跌到大關下方，且該大關過去至少 2 次「下探不破、收在上方」（支撐）
+    回傳被穿越的大關價位，否則 None。
+    """
+    if j < 5 or C[j-1] <= 0 or C[j] <= 0:
+        return None
+    step = 10 ** np.floor(np.log10(C[j-1])) / 2
+    if up:
+        lv = np.floor(C[j] / step + 1e-9) * step
+        if not (C[j-1] < lv <= C[j]):
+            return None
+        a, b = max(0, j - 120), j
+        tested = ((H[a:b] >= lv * 0.99) & (H[a:b] <= lv * 1.02) & (C[a:b] < lv)).sum()
+    else:
+        lv = np.floor(C[j-1] / step + 1e-9) * step
+        if not (C[j] < lv <= C[j-1]):
+            return None
+        a, b = max(0, j - 120), j
+        tested = ((L[a:b] <= lv * 1.01) & (L[a:b] >= lv * 0.98) & (C[a:b] >= lv)).sum()
+    return float(lv) if tested >= 2 else None
+
+
+def _round_number_signals(data, idx) -> list:
+    """
+    整數大關信號：
+      📈 攻上大關：收市升破有壓力記錄的整數大關 → 看漲
+      📉 擊破大關：收市跌破有支撐記錄的整數大關 → 看跌（新空單加上停損盤，容易加速下跌）
+      📉 攻上大關失守：剛攻上大關，5 根內又收回大關下方 → 看跌（暫時性下跌，書中提示不會維持太久）
+      📈 擊破大關收復：（對稱延伸，書中未明講）剛跌破大關，5 根內又收回大關上方 → 看漲
+    """
+    out = []
+    H, L, C = (data[c].to_numpy(dtype=float) for c in ("High", "Low", "Close"))
+    if _round_cross(H, L, C, idx, True)  is not None: out.append("📈 攻上大關")
+    if _round_cross(H, L, C, idx, False) is not None: out.append("📉 擊破大關")
+    for j in range(idx - 4, idx):
+        lv = _round_cross(H, L, C, j, True) if j >= 5 else None
+        if lv is not None and C[j:idx].min() >= lv and C[idx] < lv:
+            out.append("📉 攻上大關失守"); break
+    for j in range(idx - 4, idx):
+        lv = _round_cross(H, L, C, j, False) if j >= 5 else None
+        if lv is not None and C[j:idx].max() <= lv and C[idx] > lv:
+            out.append("📈 擊破大關收復"); break
+    return out
+
+
 def _mark_one(row, idx, data, p):
     sigs = []
     macd = row["MACD"]
@@ -1785,6 +1835,8 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_sakata_signals(data, idx))
     # ── 突破交易 ──
     sigs.extend(_breakout_signals(data, idx))
+    # ── 整數大關 ──
+    sigs.extend(_round_number_signals(data, idx))
 
     return ", ".join(sigs) if sigs else ""
 
@@ -1900,6 +1952,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 攻上大關","📈 擊破大關收復",
     "📈 突破前高","📈 突破前高確認",
     "📈 三川","📈 下跌三空","📈 紅三兵","📈 上升三法",
     "📈 Low>High","📈 HIGH_N_HIGH","📈 BreakOut_5K","📈 MACD買入","📈 EMA買入",
