@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 風險偏好下降(QQQ/SPY)","📉 QQQ跌破SMA50","📉 殖利率上升壓制成長",
     "📉 擊破大關","📉 攻上大關失守",
     "📉 跌破前低","📉 跌破前低確認",
     "📉 三山","📉 上升三空","📉 黑三兵","📉 下降三法",
@@ -328,6 +329,96 @@ def calculate_volume_profile(df, bins=50, window=100, top_n=3):
     return [{"price_center": centers[i], "volume": profile[i],
              "price_low": edges[i], "price_high": edges[i + 1]}
             for i in top_idx if profile[i] > 0]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 大市環境信號（QQQ 作為美股成長股風向標）
+#   ① 風險偏好：QQQ/SPY 比率快慢 EMA 交叉，並要求 QQQ 本身在 20 日線同側
+#   ② 大市趨勢：QQQ 穿越 50 日線
+#   ③ 利率壓力：10 年期美債殖利率（^TNX）5 日變動 ≥ 0.15 個百分點，且 QQQ 逆向
+# 全部由日線計算；日內K線只使用「前一個交易日」的結果，且只在當日第一根K線標記。
+# 隱含波動率／Gamma 無免費穩定數據來源，未納入。
+# ─────────────────────────────────────────────────────────────────────────────
+MKT_FLAG_NAMES = {
+    "MKT_RiskOn":  "📈 風險偏好上升(QQQ/SPY)",
+    "MKT_RiskOff": "📉 風險偏好下降(QQQ/SPY)",
+    "MKT_QQQ_Up":  "📈 QQQ站上SMA50",
+    "MKT_QQQ_Dn":  "📉 QQQ跌破SMA50",
+    "MKT_Yld_Dn":  "📈 殖利率回落利好成長",
+    "MKT_Yld_Up":  "📉 殖利率上升壓制成長",
+}
+_YIELD_MOVE_TH = 0.15   # 殖利率 5 日變動門檻（百分點）
+
+
+def _market_flags(qqq: pd.Series, spy: pd.Series, tnx: pd.Series) -> pd.DataFrame:
+    """由日線收市價（同一日期索引）計算大市信號旗標。只用當日及之前的數據。"""
+    ratio = qqq / spy
+    ef, es = ratio.ewm(span=5, adjust=False).mean(), ratio.ewm(span=20, adjust=False).mean()
+    sma20, sma50 = qqq.rolling(20).mean(), qqq.rolling(50).mean()
+    cross_up = (ef > es) & (ef.shift(1) <= es.shift(1))
+    cross_dn = (ef < es) & (ef.shift(1) >= es.shift(1))
+    out = pd.DataFrame(index=qqq.index)
+    out["MKT_RiskOn"]  = cross_up & (qqq > sma20)
+    out["MKT_RiskOff"] = cross_dn & (qqq < sma20)
+    out["MKT_QQQ_Up"]  = (qqq > sma50) & (qqq.shift(1) <= sma50.shift(1))
+    out["MKT_QQQ_Dn"]  = (qqq < sma50) & (qqq.shift(1) >= sma50.shift(1))
+    dy, r5 = tnx.diff(5), qqq.pct_change(5)
+    c_dn = (dy <= -_YIELD_MOVE_TH) & (r5 > 0)
+    c_up = (dy >=  _YIELD_MOVE_TH) & (r5 < 0)
+    out["MKT_Yld_Dn"] = c_dn & ~c_dn.shift(1, fill_value=False)    # 只標記條件剛成立那天
+    out["MKT_Yld_Up"] = c_up & ~c_up.shift(1, fill_value=False)
+    return out.fillna(False).astype(bool)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_market_context(period: str) -> pd.DataFrame:
+    """下載 QQQ、SPY、^TNX 日線並計算旗標；失敗回傳空表。索引為日期。"""
+    try:
+        p = period if period in ("2y", "5y", "10y", "max") else "2y"   # 50 日線需要足夠暖機期
+        cl = {}
+        for sym in ("QQQ", "SPY", "^TNX"):
+            h = yf.Ticker(sym).history(period=p, interval="1d")
+            if h.empty:
+                return pd.DataFrame()
+            h.index = pd.to_datetime(h.index).tz_localize(None).normalize()
+            cl[sym] = h["Close"][~h.index.duplicated(keep="last")]
+        px = pd.DataFrame(cl).sort_index()
+        px["^TNX"] = px["^TNX"].ffill(limit=3)
+        px = px.dropna()
+        if len(px) < 60:
+            return pd.DataFrame()
+        fl = _market_flags(px["QQQ"], px["SPY"], px["^TNX"])
+        fl.index = fl.index.date
+        return fl
+    except Exception:
+        return pd.DataFrame()
+
+
+def merge_market_flags(df: pd.DataFrame, ctx: pd.DataFrame, interval: str) -> pd.DataFrame:
+    """日線：同一日期；日內：前一個交易日的旗標，且只放在當日第一根K線。"""
+    df = df.copy()
+    cols = list(MKT_FLAG_NAMES)
+    for c in cols:
+        df[c] = False
+    if ctx is None or ctx.empty or df.empty:
+        return df
+    dts = pd.to_datetime(df["Datetime"]).dt.tz_localize(None) if pd.to_datetime(df["Datetime"]).dt.tz is not None \
+        else pd.to_datetime(df["Datetime"])
+    bar_dates = dts.dt.normalize().to_numpy(dtype="datetime64[D]")
+    ctx_dates = np.array(list(ctx.index), dtype="datetime64[D]")     # 已升序
+    if interval in ("1m", "5m", "15m", "30m", "60m", "1h"):
+        pos = np.searchsorted(ctx_dates, bar_dates, side="left") - 1  # 最後一個「早於」當日的日期
+        first_bar = ~pd.Series(bar_dates).duplicated().to_numpy()
+    else:
+        pos = np.searchsorted(ctx_dates, bar_dates, side="left")
+        ok  = (pos < len(ctx_dates)) & (ctx_dates[np.clip(pos, 0, len(ctx_dates)-1)] == bar_dates)
+        pos = np.where(ok, pos, -1)
+        first_bar = np.ones(len(df), dtype=bool)
+    valid = (pos >= 0) & first_bar
+    for c in cols:
+        arr = ctx[c].to_numpy(dtype=bool)
+        df[c] = np.where(valid, arr[np.clip(pos, 0, len(arr) - 1)], False)
+    return df
 
 
 def get_vix_data(period, interval):
@@ -754,6 +845,14 @@ def _enrich_data(df: pd.DataFrame, params: dict, mfi_win: int,
         for col in ["VIX", "VIX_Change_Pct", "VIX_EMA_Fast", "VIX_EMA_Slow"]:
             if col not in df.columns:
                 df[col] = np.nan
+
+    # 大市環境（與 VIX 相同：只在主監控啟用，回測不含）
+    if include_vix and vix_period and vix_interval:
+        df = merge_market_flags(df, get_market_context(vix_period), vix_interval)
+    else:
+        for col in MKT_FLAG_NAMES:
+            if col not in df.columns:
+                df[col] = False
 
     return df
 
@@ -1837,6 +1936,10 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_breakout_signals(data, idx))
     # ── 整數大關 ──
     sigs.extend(_round_number_signals(data, idx))
+    # ── 大市環境（QQQ）──
+    for _col, _name in MKT_FLAG_NAMES.items():
+        if _col in data.columns and bool(data[_col].iloc[idx]):
+            sigs.append(_name)
 
     return ", ".join(sigs) if sigs else ""
 
@@ -1952,6 +2055,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 風險偏好上升(QQQ/SPY)","📈 QQQ站上SMA50","📈 殖利率回落利好成長",
     "📈 攻上大關","📈 擊破大關收復",
     "📈 突破前高","📈 突破前高確認",
     "📈 三川","📈 下跌三空","📈 紅三兵","📈 上升三法",
