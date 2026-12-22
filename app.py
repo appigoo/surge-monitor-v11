@@ -12,7 +12,7 @@ v3.7 AI Prompt 功能（免 API，複製貼去任何 AI 使用）：
 50. AI 對話改善：切換 ticker 時自動清空對話歷史（避免上下文混亂）；
     system prompt 從只有爆升回測摘要，升級為注入完整即時快照 + 回測數據雙重上下文。
 
-v3.6 信號全面修復（逐一審查 62 個信號後修正 11 項錯誤 + 12 項警告）：F
+v3.6 信號全面修復（逐一審查 62 個信號後修正 11 項錯誤 + 12 項警告）：
 ── 🔴 錯誤修復 ──
 36. HIGH_N_HIGH / LOW_N_LOW：改為在 _mark_one 用 OHLC 直接計算，
     不再依賴回測中為 NaN 的 Close_N_High/Low 欄位，回測現在可正常觸發。
@@ -2762,6 +2762,130 @@ with st.expander("⚡ 一鍵全部股票自動回測 & 更新 Telegram 條件表
             )
             st.balloons()
 
+# ── 歷史資料圖像化總覽 ────────────────────────────────────────────────────────
+def _signal_side(sig: str) -> int:
+    """+1 看漲、-1 看跌、0 無方向（✅ 量價、🔥 關鍵轉折）。"""
+    if sig in SELL_SIGNALS:
+        return -1
+    if sig.startswith("📈") or sig == "🔄 新转折点(漲)":
+        return 1
+    return 0
+
+
+def _history_overview(data: pd.DataFrame, n: int = 20):
+    """
+    把最近 n 根K線整理成：圖（K線＋信號標記／成交量／多空信號淨值／RSI·MFI）與重點摘要。
+    回傳 (fig, points)；資料不足時回傳 (None, [])。
+    """
+    import html as _html
+    d = data.tail(n).reset_index(drop=True)
+    if len(d) < 3 or not {"Open", "High", "Low", "Close"}.issubset(d.columns):
+        return None, []
+
+    dt = pd.to_datetime(d["Datetime"])
+    intraday = dt.diff().dropna().median() < pd.Timedelta(hours=20)
+    labels = dt.dt.strftime("%m-%d %H:%M" if intraday else "%m-%d").tolist()
+
+    # 每根K線的信號：看漲數／看跌數／名稱
+    bull, bear, names = [], [], []
+    for m in d["異動標記"].fillna("") if "異動標記" in d.columns else [""] * len(d):
+        sigs = [x.strip() for x in str(m).split(", ") if x.strip() and "🔥" not in x]
+        sides = [_signal_side(x) for x in sigs]
+        bull.append(sides.count(1)); bear.append(sides.count(-1)); names.append(sigs)
+    bull, bear = np.array(bull), np.array(bear)
+    net = bull - bear
+
+    UP, DN, MID = "#26a69a", "#ef5350", "#8a8f98"
+    fig = make_subplots(
+        rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.035,
+        row_heights=[0.5, 0.15, 0.15, 0.2],
+        subplot_titles=("價格與信號（▲ 看漲信號　▼ 看跌信號，越大越多）", "成交量（線 = 之前5根均量）",
+                        "多空信號淨值（看漲 − 看跌）", "RSI（實線）與 MFI（虛線）"),
+    )
+    # ① K線 + VWAP + 信號標記
+    fig.add_trace(go.Candlestick(
+        x=labels, open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"],
+        increasing_line_color=UP, decreasing_line_color=DN, name="K線", showlegend=False), row=1, col=1)
+    if "VWAP" in d.columns and d["VWAP"].notna().any():
+        fig.add_trace(go.Scatter(x=labels, y=d["VWAP"], mode="lines", name="VWAP",
+                                 line=dict(color="#ffb300", width=1.5, dash="dot")), row=1, col=1)
+    pad = (d["High"].max() - d["Low"].min()) * 0.04
+    for side, color, sym, y0, name in ((1, UP, "triangle-up", d["Low"] - pad, "看漲信號"),
+                                       (-1, DN, "triangle-down", d["High"] + pad, "看跌信號")):
+        cnt = bull if side == 1 else bear
+        idx = [i for i in range(len(d)) if cnt[i] > 0]
+        if not idx:
+            continue
+        hover = ["<br>".join(_html.escape(x) for x in names[i] if _signal_side(x) == side) for i in idx]
+        fig.add_trace(go.Scatter(
+            x=[labels[i] for i in idx], y=[y0.iloc[i] for i in idx], mode="markers", name=name,
+            marker=dict(symbol=sym, color=color, size=[min(8 + 2.5 * cnt[i], 24) for i in idx],
+                        line=dict(width=0)),
+            text=hover, hovertemplate="%{x}<br>%{text}<extra></extra>"), row=1, col=1)
+
+    # ② 成交量
+    if "Volume" in d.columns:
+        vcol = [UP if c >= o else DN for o, c in zip(d["Open"], d["Close"])]
+        fig.add_trace(go.Bar(x=labels, y=d["Volume"], marker_color=vcol, opacity=0.8,
+                             name="成交量", showlegend=False), row=2, col=1)
+        if "前5均量" in d.columns:
+            fig.add_trace(go.Scatter(x=labels, y=d["前5均量"], mode="lines", name="之前5根均量",
+                                     line=dict(color=MID, width=1.5), showlegend=False), row=2, col=1)
+    # ③ 淨值
+    fig.add_trace(go.Bar(x=labels, y=net, marker_color=[UP if v > 0 else DN if v < 0 else MID for v in net],
+                         text=[f"{v:+d}" if v else "" for v in net], textposition="outside",
+                         name="淨值", showlegend=False, hovertemplate="%{x}<br>淨值 %{y:+d}<extra></extra>"),
+                  row=3, col=1)
+    fig.add_hline(y=0, line_color=MID, line_width=1, row=3, col=1)
+    # ④ RSI / MFI
+    fig.add_hrect(y0=70, y1=100, fillcolor=DN, opacity=0.08, line_width=0, row=4, col=1)
+    fig.add_hrect(y0=0, y1=30, fillcolor=UP, opacity=0.08, line_width=0, row=4, col=1)
+    if "RSI" in d.columns:
+        fig.add_trace(go.Scatter(x=labels, y=d["RSI"], mode="lines+markers", name="RSI",
+                                 line=dict(color="#5c6bc0", width=2), marker=dict(size=4)), row=4, col=1)
+    if "MFI" in d.columns:
+        fig.add_trace(go.Scatter(x=labels, y=d["MFI"], mode="lines", name="MFI",
+                                 line=dict(color="#ab47bc", width=1.5, dash="dash")), row=4, col=1)
+    fig.update_yaxes(range=[0, 100], row=4, col=1)
+    fig.update_xaxes(type="category", rangeslider_visible=False)
+    fig.update_xaxes(tickangle=-45, row=4, col=1)
+    fig.update_layout(height=760, margin=dict(l=10, r=10, t=80, b=10), hovermode="x unified",
+                      legend=dict(orientation="h", y=1.085, x=0), paper_bgcolor="rgba(0,0,0,0)",
+                      plot_bgcolor="rgba(0,0,0,0)", bargap=0.25)
+    for a in fig.layout.annotations:
+        a.update(font=dict(size=12), x=0, xanchor="left")
+
+    # ── 重點摘要 ──
+    pts = []
+    first, last = float(d["Close"].iloc[0]), float(d["Close"].iloc[-1])
+    n_up = int((d["Close"] >= d["Open"]).sum())
+    hi_i, lo_i = int(d["High"].idxmax()), int(d["Low"].idxmin())
+    pts.append(f"**走勢：** 收市 {first:.2f} → {last:.2f}（{(last/first-1)*100:+.1f}%），陽線 {n_up} 根、陰線 {len(d)-n_up} 根；"
+               f"區間最高 {d['High'].max():.2f}（{labels[hi_i]}）、最低 {d['Low'].min():.2f}（{labels[lo_i]}）。")
+    tb, ts = int(bull.sum()), int(bear.sum())
+    tilt = "偏多" if tb > ts * 1.25 else "偏空" if ts > tb * 1.25 else "多空均衡"
+    from collections import Counter as _C
+    top = _C(x for ns_ in names for x in ns_ if _signal_side(x) != 0).most_common(3)
+    pts.append(f"**信號：** 看漲 {tb} 次、看跌 {ts} 次 → **{tilt}**。最常出現：" +
+               ("、".join(f"{k}（{v}）" for k, v in top) if top else "無") + "。")
+    lb, ls = int(bull[-1]), int(bear[-1])
+    vs_vwap = ""
+    if "VWAP" in d.columns and pd.notna(d["VWAP"].iloc[-1]):
+        vs_vwap = f"，收市在 VWAP {'之上' if last >= d['VWAP'].iloc[-1] else '之下'}"
+    pts.append(f"**最新一根（{labels[-1]}）：** 看漲信號 {lb} 個、看跌信號 {ls} 個{vs_vwap}。")
+    if "Volume" in d.columns and "前5均量" in d.columns and pd.notna(d["前5均量"].iloc[-1]) and d["前5均量"].iloc[-1] > 0:
+        r = d["Volume"].iloc[-1] / d["前5均量"].iloc[-1]
+        pts.append(f"**量能：** 最新成交量是之前5根均量的 {r:.2f} 倍（{'放量' if r > 1 else '縮量'}）。")
+    mom = []
+    if "RSI" in d.columns and pd.notna(d["RSI"].iloc[-1]):
+        v = float(d["RSI"].iloc[-1]); mom.append(f"RSI {v:.1f}（{'超買' if v > 70 else '超賣' if v < 30 else '中性'}）")
+    if "MFI" in d.columns and pd.notna(d["MFI"].iloc[-1]):
+        v = float(d["MFI"].iloc[-1]); mom.append(f"MFI {v:.1f}（{'超買' if v > 80 else '超賣' if v < 20 else '中性'}）")
+    if mom:
+        pts.append("**動能：** " + "、".join(mom) + "。")
+    return fig, pts
+
+
 tabs = st.tabs([f"📈 {t}" for t in selected_tickers] + ["🔬 回測分析", "📡 Screener選股", "📊 監控總覽"])
 
 
@@ -3121,6 +3245,17 @@ for tab_idx, ticker in enumerate(selected_tickers):
             st.dataframe(data[show_cols].tail(20), height=460, use_container_width=True,
                          column_config={"異動標記":   st.column_config.TextColumn(width="large"),
                                         "單根解讀": st.column_config.TextColumn(width="large")})
+
+            # ── 歷史資料圖像化總覽 ────────────────────────────────────────────
+            st.subheader(f"🖼️ {ticker} 圖像化總覽（最近 20 筆）")
+            _ov_fig, _ov_pts = _history_overview(data, 20)
+            if _ov_fig is None:
+                st.info("數據不足，無法繪製總覽。")
+            else:
+                for _p in _ov_pts:
+                    st.markdown(f"- {_p}")
+                st.plotly_chart(_ov_fig, use_container_width=True, key=f"hist_overview_{ticker}")
+                st.caption("綠 = 上漲／看漲，紅 = 下跌／看跌；信號只代表單一條件，滑鼠移到標記上可看到信號名稱。")
 
             # ── Percentile table ───────────────────────────────────────────────
             with st.expander(f"📊 前 {PERCENTILE_TH}% 數據範圍"):
