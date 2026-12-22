@@ -12,7 +12,7 @@ v3.7 AI Prompt 功能（免 API，複製貼去任何 AI 使用）：
 50. AI 對話改善：切換 ticker 時自動清空對話歷史（避免上下文混亂）；
     system prompt 從只有爆升回測摘要，升級為注入完整即時快照 + 回測數據雙重上下文。
 
-v3.6 信號全面修復（逐一審查 62 個信號後修正 11 項錯誤 + 12 項警告）：
+v3.6 信號全面修復（逐一審查 62 個信號後修正 11 項錯誤 + 12 項警告）：F
 ── 🔴 錯誤修復 ──
 36. HIGH_N_HIGH / LOW_N_LOW：改為在 _mark_one 用 OHLC 直接計算，
     不再依賴回測中為 NaN 的 Close_N_High/Low 欄位，回測現在可正常觸發。
@@ -2053,7 +2053,7 @@ ALL_BT_INTERVALS = ["1m","5m","15m","30m","1h","1d","1wk","1mo"]
 with st.sidebar:
     st.header("⚙️ 參數設定")
     input_tickers     = st.text_input("股票代號（逗號分隔）",
-                                       "CVX, AAPL, META, TSM, AMD, WFC, C, XOM, COP")
+                                       "QQQ,TSLA,TSLL,SPCX,AAPL,GOOGL,XPEV,NIO,MSFT,NVDA,VST,RKLB,MU,AVGO,NKE,AMZN,ANT")
     selected_period   = st.selectbox("時間範圍",
                                       ["1d","5d","1mo","3mo","6mo","1y","2y","5y","ytd","max"], index=5)
     selected_interval = st.selectbox("資料間隔",
