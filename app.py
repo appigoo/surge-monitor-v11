@@ -185,7 +185,50 @@ SELL_SIGNALS = {
 # ═════════════════════════════════════════════════════════════════════════════
 
 
-def send_telegram_alert(msg: str, ticker: str = None) -> tuple:
+# ── Telegram 重複訊息冷卻（時間式去重）──────────────────────────────────────────
+# 同一「訊息鍵」（股票 + 週期 + 信號／條件）在冷卻秒數內只推送一次。
+# 記錄存放在整個 Streamlit 程式共用的記憶體中，所以重新整理頁面或開新分頁也不會失效；
+# 程式重啟後會清空。冷卻秒數由側邊欄設定（1–3600 秒）。
+@st.cache_resource
+def _tg_cooldown_store() -> dict:
+    import threading
+    return {"t": {}, "lock": threading.Lock()}
+
+
+def _tg_cooldown_secs() -> int:
+    try:
+        return max(1, min(3600, int(st.session_state.get("tg_cooldown_s", 300))))
+    except Exception:
+        return 300
+
+
+def _tg_cooldown_left(key: str) -> float:
+    """該訊息鍵還需等待多少秒才可再次推送；0 = 可以推送。"""
+    store = _tg_cooldown_store()
+    with store["lock"]:
+        last = store["t"].get(key)
+    if last is None:
+        return 0.0
+    return max(0.0, _tg_cooldown_secs() - (time.time() - last))
+
+
+def _tg_cooldown_record(key: str):
+    store = _tg_cooldown_store()
+    now = time.time()
+    with store["lock"]:
+        store["t"][key] = now
+        for k in [k for k, v in store["t"].items() if now - v > 3600]:   # 清理過期記錄
+            del store["t"][k]
+
+
+def _tg_auto_key(msg: str, ticker) -> str:
+    """沒有指定訊息鍵時：把訊息中的數字（價格、RSI…）抹掉後當作鍵。"""
+    import hashlib
+    body = re.sub(r"\d+(?:[.,]\d+)*", "#", msg)
+    return "auto|%s|%s" % (ticker, hashlib.sha1(body.encode("utf-8")).hexdigest()[:16])
+
+
+def send_telegram_alert(msg: str, ticker: str = None, dedup_key: str = None) -> tuple:
     """
     Send a plain-text message via Telegram Bot API.
     Returns (success: bool, error_msg: str).
@@ -210,6 +253,12 @@ def send_telegram_alert(msg: str, ticker: str = None) -> tuple:
         except Exception:
             pass
 
+    # 熔斷機制 3：冷卻時間內的相同訊息不重複推送
+    _ck = dedup_key or _tg_auto_key(msg, ticker)
+    _left = _tg_cooldown_left(_ck)
+    if _left > 0:
+        return False, f"冷卻中（相同訊息還需 {_left:.0f} 秒才會再推送）"
+
     if not (BOT_TOKEN and CHAT_ID):
         return False, "Telegram 未設定（請在 secrets.toml 中設定 BOT_TOKEN 和 CHAT_ID）"
     try:
@@ -226,6 +275,7 @@ def send_telegram_alert(msg: str, ticker: str = None) -> tuple:
         r = requests.post(url, json=payload, timeout=15)
         resp = r.json()
         if r.status_code == 200 and resp.get("ok"):
+            _tg_cooldown_record(_ck)
             return True, ""
         else:
             err = resp.get("description", f"HTTP {r.status_code}")
@@ -2003,7 +2053,7 @@ ALL_BT_INTERVALS = ["1m","5m","15m","30m","1h","1d","1wk","1mo"]
 with st.sidebar:
     st.header("⚙️ 參數設定")
     input_tickers     = st.text_input("股票代號（逗號分隔）",
-                                       "QQQ,TSLA,TSLL,SPCX,AAPL,GOOGL,XPEV,NIO,MSFT,NVDA,VST,RKLB,MU,AVGO,NKE,AMZN,ANT")
+                                       "CVX, AAPL, META, TSM, AMD, WFC, C, XOM, COP")
     selected_period   = st.selectbox("時間範圍",
                                       ["1d","5d","1mo","3mo","6mo","1y","2y","5y","ytd","max"], index=5)
     selected_interval = st.selectbox("資料間隔",
@@ -2084,6 +2134,12 @@ with st.sidebar:
         default=["📈 新买入信号"],
         key="global_selected_signals",
         help="此清單會套用到上方所有股票代號；個別股票仍可用各自的 Telegram 開關靜音。",
+    )
+    st.number_input(
+        "🔁 相同訊息冷卻時間（秒）", min_value=1, max_value=3600, value=300, step=1,
+        key="tg_cooldown_s",
+        help="同一股票、同一週期的同一個信號／條件，在這段秒數內只會推送一次；"
+             "時間過後如果信號仍然成立，會再推送。範圍 1–3600 秒。",
     )
 
 # ── 每支股票預設條件表 ─────────────────────────────────────────────────────────
@@ -3138,8 +3194,11 @@ for tab_idx, ticker in enumerate(selected_tickers):
                         f"成交量：{_fmt_vol(data['Volume'].iloc[-1])}  "
                         f"({data['成交量標記'].iloc[-1]})"
                     )
+                    _sig_ck = f"sig|{ticker}|{selected_interval}|{sig}"
                     if st.session_state.get(f"tg_enabled_{ticker}", True):
-                        _ok, _err = send_telegram_alert(_msg, ticker=ticker)
+                        if _tg_cooldown_left(_sig_ck) > 0:
+                            continue   # 冷卻中：不推送、也不標記，冷卻結束後若仍成立再推送
+                        _ok, _err = send_telegram_alert(_msg, ticker=ticker, dedup_key=_sig_ck)
                         if _ok:
                             _tg_mark_sent(_dedup_key_sig, sig)
                             st.toast(f"📡 Telegram 已推送：{sig} ({_p1_dir_label})", icon="✅")
@@ -3325,13 +3384,16 @@ for tab_idx, ticker in enumerate(selected_tickers):
                         )
                         if _tg_already_sent(_dedup_key_cond, _cond_id):
                             continue  # 已發送過，跳過
+                        _cond_ck = f"cond|{ticker}|{selected_interval}|{_cond_id}"
+                        if _tg_cooldown_left(_cond_ck) > 0:
+                            continue  # 冷卻中：不推送、也不標記
 
                         _msg = _build_tg_msg(
                             rank=_rank, backtest_wr=_wr,
                             match_no=_mn, total_matches=_total_matched,
                             direction=_dir, matched_signals=_msigs,
                         )
-                        _ok, _err = send_telegram_alert(_msg, ticker=ticker)
+                        _ok, _err = send_telegram_alert(_msg, ticker=ticker, dedup_key=_cond_ck)
                         if _ok:
                             _send_ok_count += 1
                             _tg_mark_sent(_dedup_key_cond, _cond_id)
