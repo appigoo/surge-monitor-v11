@@ -932,24 +932,6 @@ def _attach_kline_and_vol(df: pd.DataFrame, ticker: str, period: str,
 #  用可哈希參數作 key，避免每次 rerun 重抓網路。TTL=60s 保持近即時。
 # ═════════════════════════════════════════════════════════════════════════════
 
-def _drop_incomplete_bars(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    排除開高低收有空值的K線。Yahoo 偶爾會為最新一天回傳只有成交量的空殼K線
-    （價格欄位全是 None），若不排除，所有指標和信號都會在這根算成空值。
-    被排除的日期記錄在 df.attrs["dropped_bars"]，供畫面提示。
-    """
-    need = [c for c in ("Open", "High", "Low", "Close") if c in df.columns]
-    if df.empty or not need:
-        return df
-    bad = df[need].isna().any(axis=1)
-    if not bad.any():
-        return df
-    dropped = [str(x)[:16] for x in df.loc[bad, "Datetime"]] if "Datetime" in df.columns else []
-    out = df.loc[~bad].reset_index(drop=True)
-    out.attrs["dropped_bars"] = dropped
-    return out
-
-
 @st.cache_data(ttl=60, show_spinner=False)
 def _fetch_price_data(ticker: str, period: str, interval: str) -> pd.DataFrame:
     """
@@ -963,7 +945,7 @@ def _fetch_price_data(ticker: str, period: str, interval: str) -> pd.DataFrame:
     if "Date" in df.columns:
         df = df.rename(columns={"Date": "Datetime"})
     df["Datetime"] = pd.to_datetime(df["Datetime"]).dt.tz_localize(None)
-    return _drop_incomplete_bars(df)
+    return df
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -980,7 +962,6 @@ def get_kline_patterns(ticker: str, period: str, interval: str,
     if "Date" in df.columns:
         df = df.rename(columns={"Date": "Datetime"})
     df["Datetime"]  = pd.to_datetime(df["Datetime"]).dt.tz_localize(None)
-    df = _drop_incomplete_bars(df)
     df["前5均量"]   = df["Volume"].rolling(window=5).mean().shift(1)
 
     patterns, interps = [], []
@@ -2072,7 +2053,7 @@ ALL_BT_INTERVALS = ["1m","5m","15m","30m","1h","1d","1wk","1mo"]
 with st.sidebar:
     st.header("⚙️ 參數設定")
     input_tickers     = st.text_input("股票代號（逗號分隔）",
-                                       "CVX, AAPL, META, TSM, AMD, WFC, C, XOM, COP")
+                                       "QQQ,TSLA,TSLL,SPCX,AAPL,GOOGL,XPEV,NIO,MSFT,NVDA,VST,RKLB,MU,AVGO,NKE,AMZN,ANT,GLD")
     selected_period   = st.selectbox("時間範圍",
                                       ["1d","5d","1mo","3mo","6mo","1y","2y","5y","ytd","max"], index=5)
     selected_interval = st.selectbox("資料間隔",
@@ -2329,7 +2310,6 @@ def _run_backtest_for_ticker(
         if "Date" in bt_data.columns:
             bt_data = bt_data.rename(columns={"Date": "Datetime"})
         bt_data["Datetime"] = pd.to_datetime(bt_data["Datetime"]).dt.tz_localize(None)
-        bt_data = _drop_incomplete_bars(bt_data)
         if len(bt_data) < 30:
             return None, None, None, f"資料不足（{len(bt_data)} 根K線 < 30）"
 
@@ -3056,12 +3036,6 @@ for tab_idx, ticker in enumerate(selected_tickers):
             data = _fetch_price_data(ticker, selected_period, selected_interval)
             if data.empty or len(data) < 5:
                 st.warning(f"⚠️ {ticker} 數據不足"); continue
-            _dropped = data.attrs.get("dropped_bars", [])
-            if _dropped:
-                st.warning(
-                    f"⚠️ {ticker}：Yahoo 尚未提供 {'、'.join(_dropped)} 的價格（只有成交量，開高低收為空），"
-                    f"該根已排除，畫面顯示的是上一根完整K線。數據補齊後下次刷新會自動出現。",
-                    icon="⚠️")
 
             # ── Basic columns ─────────────────────────────────────────────────
             hl_range = (data["High"] - data["Low"]).replace(0, np.nan)
@@ -4098,7 +4072,6 @@ def _surge_backtest(
         if "Date" in raw.columns:
             raw = raw.rename(columns={"Date": "Datetime"})
         raw["Datetime"] = pd.to_datetime(raw["Datetime"]).dt.tz_localize(None)
-        raw = _drop_incomplete_bars(raw)
         raw = raw.dropna(subset=["Close","Volume"]).reset_index(drop=True)
     except Exception as e:
         result["error"] = str(e)
