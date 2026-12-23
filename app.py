@@ -932,6 +932,77 @@ def _attach_kline_and_vol(df: pd.DataFrame, ticker: str, period: str,
 #  用可哈希參數作 key，避免每次 rerun 重抓網路。TTL=60s 保持近即時。
 # ═════════════════════════════════════════════════════════════════════════════
 
+def _drop_incomplete_bars(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    排除開高低收有空值的K線。Yahoo 偶爾會為最新一天回傳只有成交量的空殼K線
+    （價格欄位全是 None），若不排除，所有指標和信號都會在這根算成空值。
+    被排除的日期記錄在 df.attrs["dropped_bars"]，供畫面提示。
+    """
+    need = [c for c in ("Open", "High", "Low", "Close") if c in df.columns]
+    if df.empty or not need:
+        return df
+    bad = df[need].isna().any(axis=1)
+    if not bad.any():
+        return df
+    dropped = [str(x)[:16] for x in df.loc[bad, "Datetime"]] if "Datetime" in df.columns else []
+    out = df.loc[~bad].reset_index(drop=True)
+    out.attrs = {**df.attrs, "dropped_bars": dropped}
+    return out
+
+
+def _repair_daily_bars(ticker: str, df: pd.DataFrame, interval: str) -> pd.DataFrame:
+    """
+    日線修補：Yahoo 有時會讓某一天的開高低收為空，或整根缺失。
+    這時用同一股票的 1 小時線重新合成該日：開 = 首根開、高 = 最高、低 = 最低、收 = 末根收，
+    成交量沿用日線（若為空才用小時成交量加總）。
+    只補「空值的日子」和「日期範圍內缺失、但小時線有交易的日子」；假日小時線沒有數據，不會被補。
+    補好的日期記錄在 df.attrs["repaired_bars"]。任何失敗都靜默返回原數據。
+    """
+    if interval != "1d" or df.empty or "Datetime" not in df.columns:
+        return df
+    ohlc = ["Open", "High", "Low", "Close"]
+    bad = df[ohlc].isna().any(axis=1)
+    try:
+        h = yf.Ticker(ticker).history(period="1mo", interval="1h").reset_index()
+        if "Date" in h.columns:
+            h = h.rename(columns={"Date": "Datetime"})
+        h["Datetime"] = pd.to_datetime(h["Datetime"]).dt.tz_localize(None)   # 保留交易所當地時間
+        h = h.dropna(subset=ohlc)
+        if h.empty:
+            return df
+        h["_d"] = h["Datetime"].dt.normalize()
+        agg = h.groupby("_d").agg(Open=("Open", "first"), High=("High", "max"),
+                                  Low=("Low", "min"), Close=("Close", "last"),
+                                  Volume=("Volume", "sum"))
+        out = df.copy()
+        have = set(pd.to_datetime(out["Datetime"]).dt.normalize())
+        lo, hi = min(have), max(have)
+        repaired = []
+        for i in out.index[bad]:                                   # ① 補空值
+            d0 = pd.Timestamp(out.at[i, "Datetime"]).normalize()
+            if d0 in agg.index:
+                for c in ohlc:
+                    out.at[i, c] = agg.at[d0, c]
+                if pd.isna(out.at[i, "Volume"]) or out.at[i, "Volume"] == 0:
+                    out.at[i, "Volume"] = agg.at[d0, "Volume"]
+                repaired.append(str(d0.date()))
+        missing = [d for d in agg.index if lo < d < hi and d not in have]   # ② 補整根缺失
+        if missing:
+            add = agg.loc[missing].reset_index().rename(columns={"_d": "Datetime"})
+            for c in out.columns:
+                if c not in add.columns:
+                    add[c] = np.nan
+            out = pd.concat([out, add[out.columns]], ignore_index=True)
+            out = out.sort_values("Datetime").reset_index(drop=True)
+            repaired += [str(d.date()) for d in missing]
+        out.attrs = dict(df.attrs)
+        if repaired:
+            out.attrs["repaired_bars"] = sorted(repaired)
+        return out
+    except Exception:
+        return df
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _fetch_price_data(ticker: str, period: str, interval: str) -> pd.DataFrame:
     """
@@ -945,7 +1016,8 @@ def _fetch_price_data(ticker: str, period: str, interval: str) -> pd.DataFrame:
     if "Date" in df.columns:
         df = df.rename(columns={"Date": "Datetime"})
     df["Datetime"] = pd.to_datetime(df["Datetime"]).dt.tz_localize(None)
-    return df
+    df = _repair_daily_bars(ticker, df, interval)      # 先嘗試用小時線補回空白／缺失的日子
+    return _drop_incomplete_bars(df)                    # 補不回的才排除
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -962,6 +1034,7 @@ def get_kline_patterns(ticker: str, period: str, interval: str,
     if "Date" in df.columns:
         df = df.rename(columns={"Date": "Datetime"})
     df["Datetime"]  = pd.to_datetime(df["Datetime"]).dt.tz_localize(None)
+    df = _drop_incomplete_bars(df)
     df["前5均量"]   = df["Volume"].rolling(window=5).mean().shift(1)
 
     patterns, interps = [], []
@@ -2310,6 +2383,7 @@ def _run_backtest_for_ticker(
         if "Date" in bt_data.columns:
             bt_data = bt_data.rename(columns={"Date": "Datetime"})
         bt_data["Datetime"] = pd.to_datetime(bt_data["Datetime"]).dt.tz_localize(None)
+        bt_data = _drop_incomplete_bars(bt_data)
         if len(bt_data) < 30:
             return None, None, None, f"資料不足（{len(bt_data)} 根K線 < 30）"
 
@@ -3036,6 +3110,16 @@ for tab_idx, ticker in enumerate(selected_tickers):
             data = _fetch_price_data(ticker, selected_period, selected_interval)
             if data.empty or len(data) < 5:
                 st.warning(f"⚠️ {ticker} 數據不足"); continue
+            _repaired = data.attrs.get("repaired_bars", [])
+            if _repaired:
+                st.info(f"ℹ️ {ticker}：Yahoo 日線缺少 {'、'.join(_repaired)} 的數據，已改用 1 小時線重新合成。"
+                        f"成交量可能與官方日線略有差異。")
+            _dropped = data.attrs.get("dropped_bars", [])
+            if _dropped:
+                st.warning(
+                    f"⚠️ {ticker}：Yahoo 尚未提供 {'、'.join(_dropped)} 的價格（只有成交量，開高低收為空），"
+                    f"該根已排除，畫面顯示的是上一根完整K線。數據補齊後下次刷新會自動出現。",
+                    icon="⚠️")
 
             # ── Basic columns ─────────────────────────────────────────────────
             hl_range = (data["High"] - data["Low"]).replace(0, np.nan)
@@ -4072,6 +4156,7 @@ def _surge_backtest(
         if "Date" in raw.columns:
             raw = raw.rename(columns={"Date": "Datetime"})
         raw["Datetime"] = pd.to_datetime(raw["Datetime"]).dt.tz_localize(None)
+        raw = _drop_incomplete_bars(raw)
         raw = raw.dropna(subset=["Close","Volume"]).reset_index(drop=True)
     except Exception as e:
         result["error"] = str(e)
