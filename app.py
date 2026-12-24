@@ -3022,6 +3022,117 @@ def _history_overview(data: pd.DataFrame, n: int = 20):
     return fig, pts
 
 
+# ── 勝率圖像化總覽 ────────────────────────────────────────────────────────────
+def _wilson_ci(wins: float, n: int, z: float = 1.96):
+    """勝率的 95% Wilson 信賴區間（百分比）。"""
+    if n <= 0:
+        return 0.0, 100.0
+    p = wins / n
+    den = 1 + z * z / n
+    ctr = (p + z * z / (2 * n)) / den
+    half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+    return max(0.0, ctr - half) * 100, min(1.0, ctr + half) * 100
+
+
+def _winrate_overview(sr_df: pd.DataFrame, latest_marks):
+    """
+    把各信號勝率整理成兩張圖和重點摘要：
+      圖①：最新一根觸發的信號，各自的歷史勝率（含 95% 誤差線，◆ = 基準）
+      圖②：全部信號「次數 vs 超額勝率」；灰色漏斗 = 純運氣的 95% 波動範圍，
+           只有跑出漏斗外的點才有統計意義
+    回傳 (fig_latest, fig_scatter, points, no_history)。
+    """
+    import html as _html
+    UP, DN, MID = "#26a69a", "#ef5350", "#8a8f98"
+    df = sr_df.copy()
+    df["_wins"] = df["勝率(%)"] * df["次數"] / 100
+    df["_noise"] = 98.0 / np.sqrt(df["次數"])           # 純運氣的 95% 波動（百分點）
+    df["_out"] = df["超額(pp)"].abs() > df["_noise"]
+
+    # ── 最新一根 ──
+    latest = [x.strip() for x in str(latest_marks or "").split(", ") if x.strip() and "🔥" not in x]
+    hit = df[df["信號"].isin(latest)].sort_values("勝率(%)")
+    no_history = [x for x in latest if x not in set(df["信號"])]
+    fig1 = None
+    if len(hit):
+        lo, hi = zip(*[_wilson_ci(w, int(n)) for w, n in zip(hit["_wins"], hit["次數"])])
+        wr = hit["勝率(%)"].to_numpy()
+        colors = [UP if d == "做多" else DN for d in hit["方向"]]
+        alpha = [1.0 if n >= 30 else 0.4 for n in hit["次數"]]
+        fig1 = go.Figure()
+        fig1.add_trace(go.Bar(
+            y=hit["信號"], x=wr, orientation="h", name="勝率",
+            marker=dict(color=[f"rgba({int(c[1:3],16)},{int(c[3:5],16)},{int(c[5:7],16)},{a})"
+                               for c, a in zip(colors, alpha)]),
+            error_x=dict(type="data", symmetric=False, array=np.array(hi) - wr, arrayminus=wr - np.array(lo),
+                         color=MID, thickness=1.5, width=4),
+            text=[("⚠ " if n < 30 else "") + f"{w:.0f}%｜{int(n)}次" for w, n in zip(wr, hit["次數"])],
+            textposition="inside", insidetextanchor="start", textfont=dict(color="white", size=12),
+            customdata=np.c_[hit["方向"], hit["基準(%)"], hit["超額(pp)"], lo, hi],
+            hovertemplate="<b>%{y}</b><br>%{customdata[0]}勝率 %{x:.1f}%<br>基準 %{customdata[1]:.1f}%｜超額 %{customdata[2]:+.1f}pp"
+                          "<br>95%範圍 %{customdata[3]:.0f}%–%{customdata[4]:.0f}%<extra></extra>"))
+        fig1.add_trace(go.Scatter(
+            y=hit["信號"], x=hit["基準(%)"], mode="markers", name="基準（不論信號的平均）",
+            marker=dict(symbol="diamond", size=9, color="#ffb300", line=dict(color="white", width=1)),
+            hoverinfo="skip"))
+        fig1.add_vline(x=50, line_dash="dot", line_color=MID)
+        fig1.update_xaxes(range=[0, 100], title="下一根收市方向正確的比例（%）")
+        fig1.update_layout(height=max(220, 48 * len(hit) + 110), margin=dict(l=10, r=10, t=30, b=10),
+                           legend=dict(orientation="h", y=1.12, x=0), paper_bgcolor="rgba(0,0,0,0)",
+                           plot_bgcolor="rgba(0,0,0,0)", bargap=0.35)
+
+    # ── 全部信號散點 ──
+    fig2 = go.Figure()
+    nmax = max(int(df["次數"].max()), 10)
+    xs = np.linspace(1, nmax * 1.2, 200)
+    fig2.add_trace(go.Scatter(x=np.r_[xs, xs[::-1]], y=np.r_[98 / np.sqrt(xs), -98 / np.sqrt(xs)[::-1]],
+                              fill="toself", fillcolor="rgba(138,143,152,0.18)", line=dict(width=0),
+                              name="純運氣的 95% 範圍", hoverinfo="skip"))
+    fig2.add_hline(y=0, line_color=MID, line_width=1)
+    for dir_, color, sym in (("做多", UP, "triangle-up"), ("做空", DN, "triangle-down")):
+        sub = df[df["方向"] == dir_]
+        if sub.empty:
+            continue
+        fig2.add_trace(go.Scatter(
+            x=sub["次數"], y=sub["超額(pp)"], mode="markers+text", name=f"{dir_}信號",
+            marker=dict(symbol=sym, color=color, size=[13 if o else 8 for o in sub["_out"]],
+                        opacity=[1.0 if o else 0.55 for o in sub["_out"]],
+                        line=dict(color="white", width=[1.5 if o else 0 for o in sub["_out"]])),
+            text=[_html.escape(x.split(" ", 1)[-1]) if o else "" for x, o in zip(sub["信號"], sub["_out"])],
+            textposition="top center", textfont=dict(size=11),
+            customdata=np.c_[sub["信號"].map(_html.escape), sub["勝率(%)"], sub["基準(%)"]],
+            hovertemplate="<b>%{customdata[0]}</b><br>次數 %{x}｜勝率 %{customdata[1]:.1f}%｜基準 %{customdata[2]:.1f}%"
+                          "<br>超額 %{y:+.1f}pp<extra></extra>"))
+    fig2.update_xaxes(title="觸發次數（越右邊越可靠）", type="log",
+                     tickvals=[1, 2, 5, 10, 20, 50, 100, 200, 500, 1000], ticktext=["1", "2", "5", "10", "20", "50", "100", "200", "500", "1000"])
+    fig2.update_yaxes(title="超額勝率（pp，高於基準為正）", zeroline=False)
+    fig2.update_layout(height=420, margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.1, x=0),
+                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+
+    # ── 摘要 ──
+    tot, wins = int(df["次數"].sum()), float(df["_wins"].sum())
+    n_out = int(df["_out"].sum())
+    pts = [f"**整體：** {len(df)} 個信號、共 {tot} 次觸發，合計勝率 {wins / tot * 100:.1f}%。"
+           f"次數 ≥30 的有 {int((df['次數'] >= 30).sum())} 個，次數 <10 的有 {int((df['次數'] < 10).sum())} 個。",
+           f"**統計意義：** 有 {n_out} 個信號跑出「純運氣範圍」；純靠運氣大約也會有 {len(df) * 0.05:.1f} 個，"
+           f"所以只有遠遠超出、且次數足夠的才值得關注。"]
+    strong = df[df["_out"] & (df["次數"] >= 10)].sort_values("超額(pp)", key=lambda x: -x.abs()).head(3)
+    if len(strong):
+        pts.append("**值得跟進：** " + "；".join(
+            f"{r['信號']}（{r['方向']}勝率 {r['勝率(%)']:.0f}%，{int(r['次數'])}次，{r['超額(pp)']:+.0f}pp）"
+            for _, r in strong.iterrows()) + "。仍需用前後半段或多支股票驗證。")
+    if latest:
+        if len(hit):
+            best = hit.sort_values("超額(pp)", ascending=False).iloc[0]
+            pts.append(f"**最新一根：** 觸發 {len(latest)} 個信號，其中 {len(hit)} 個有歷史勝率；"
+                       f"最高超額的是 {best['信號']}（{best['勝率(%)']:.0f}%，{int(best['次數'])}次）。")
+        else:
+            pts.append(f"**最新一根：** 觸發 {len(latest)} 個信號，但歷史上都沒有可統計的樣本。")
+    else:
+        pts.append("**最新一根：** 沒有觸發任何信號。")
+    return fig1, fig2, pts, no_history
+
+
 tabs = st.tabs([f"📈 {t}" for t in selected_tickers] + ["🔬 回測分析", "📡 Screener選股", "📊 監控總覽"])
 
 
@@ -3381,6 +3492,24 @@ for tab_idx, ticker in enumerate(selected_tickers):
                                             "勝率(%)": st.column_config.NumberColumn(format="%.1f%%"),
                                             "基準(%)": st.column_config.NumberColumn(format="%.1f%%"),
                                             "超額(pp)": st.column_config.NumberColumn(format="%+.1f")})
+
+                # ── 勝率圖像化總覽 ────────────────────────────────────────────
+                st.subheader(f"🖼️ {ticker} 勝率圖像化總覽")
+                _f1, _f2, _wpts, _nohist = _winrate_overview(sr_df, data["異動標記"].iloc[-1])
+                for _p in _wpts:
+                    st.markdown(f"- {_p}")
+                st.markdown(f"**① 最新一根（{pd.to_datetime(data['Datetime'].iloc[-1]).strftime('%m-%d %H:%M')}）"
+                            f"所有信號的歷史勝率**")
+                if _f1 is not None:
+                    st.plotly_chart(_f1, use_container_width=True, key=f"wr_latest_{ticker}")
+                    st.caption("柱 = 勝率（綠 = 做多、紅 = 做空）；灰色誤差線 = 95% 可信範圍；黃色 ◆ = 基準；"
+                               "淡色柱和 ⚠ = 樣本少於 30 次。誤差線跨過 50% 的，代表勝率和擲硬幣沒有顯著差別。")
+                if _nohist:
+                    st.caption("歷史上沒有可統計樣本：" + "、".join(_nohist))
+                st.markdown("**② 全部信號：次數 vs 超額勝率**")
+                st.plotly_chart(_f2, use_container_width=True, key=f"wr_scatter_{ticker}")
+                st.caption("灰色區域 = 純運氣會出現的範圍；有標籤的大點才跑出範圍外。"
+                           "點越靠右（次數越多）越可靠；靠近左邊的高勝率多半只是樣本太少。")
 
             # ── History table ─────────────────────────────────────────────────
             st.subheader(f"📋 {ticker} 歷史資料（最近 20 筆）")
