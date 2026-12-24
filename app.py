@@ -1769,6 +1769,63 @@ def _round_number_signals(data, idx) -> list:
     return out
 
 
+def _cup_handle_signal(data, idx):
+    """
+    杯柄型態（看漲，順勢；書中建議用日線以上）。只使用第 idx 根及之前的數據。
+    結構（由左至右）：
+      ① 杯子左緣高點 a：之前有上漲（a 的收市比前 60 根最低點高 ≥10%）
+      ② 杯身：回檔 12%–50% 至杯底 b，再反彈；杯底在杯身 25%–75% 處，
+              且呈圓弧（低於杯身一半深度的 K 線占比 >55%，V 形約 50%）
+      ③ 杯子右緣高點 c：反彈到左緣高點的 90%–105%
+      ④ 握柄：c 之後回落 3%–20%（解套賣壓），長度 4–35 根且不超過杯身一半，
+              握柄低點仍在杯身上半部
+      ⑤ 買進訊號：收市首次突破握柄左端高點（c 的最高價）
+    杯身 ≥60 根且深度 ≤25% 時稱「碟狀帶柄」。
+    回傳信號名稱，沒有則 None。
+    """
+    if idx < 45:
+        return None
+    H, L, C = (data[c].to_numpy(dtype=float) for c in ("High", "Low", "Close"))
+    if np.isnan(C[idx]):
+        return None
+    # ⑤ 握柄左端高點 c：最近 35 根（不含當根）的最高價，至少隔 4 根
+    lo = max(0, idx - 35)
+    c = lo + int(np.argmax(H[lo:idx]))
+    R = H[c]
+    if idx - c < 4 or not (C[idx] > R):
+        return None
+    # ④ 握柄
+    seg = slice(c + 1, idx)
+    d = c + 1 + int(np.argmin(L[seg]))
+    pull = (R - L[d]) / R
+    hlen = idx - c
+    if not (0.03 <= pull <= 0.20 and 4 <= hlen <= 35):
+        return None
+    # ① 左緣高點 a：c 之前 15～150 根內的最高價
+    a_lo, a_hi = max(0, c - 150), c - 15
+    if a_hi <= a_lo:
+        return None
+    a = a_lo + int(np.argmax(H[a_lo:a_hi + 1]))
+    # ③ 右緣接近左緣高點
+    if not (0.90 * H[a] <= R <= 1.05 * H[a]):
+        return None
+    # ② 杯身
+    width = c - a
+    b = a + int(np.argmin(L[a:c + 1]))
+    depth = (H[a] - L[b]) / H[a]
+    if not (0.12 <= depth <= 0.50 and width >= 25 and 0.25 <= (b - a) / width <= 0.75):
+        return None
+    mid = L[b] + 0.5 * (H[a] - L[b])
+    if not ((C[a:c + 1] < mid).mean() > 0.55):                     # 圓弧而非 V 形
+        return None
+    if hlen > width / 2 or L[d] < L[b] + 0.5 * (R - L[b]):         # 握柄較短且停在杯身上半部
+        return None
+    # ① 之前有上漲
+    if a < 20 or not (C[a] >= 1.10 * L[max(0, a - 60):a].min()):
+        return None
+    return "📈 碟狀帶柄型態" if (width >= 60 and depth <= 0.25) else "📈 杯柄型態"
+
+
 def _mark_one(row, idx, data, p):
     sigs = []
     macd = row["MACD"]
@@ -2059,6 +2116,10 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_breakout_signals(data, idx))
     # ── 整數大關 ──
     sigs.extend(_round_number_signals(data, idx))
+    # ── 杯柄型態 ──
+    _ch = _cup_handle_signal(data, idx)
+    if _ch:
+        sigs.append(_ch)
     # ── 大市環境（QQQ）──
     for _col, _name in MKT_FLAG_NAMES.items():
         if _col in data.columns and bool(data[_col].iloc[idx]):
@@ -2126,7 +2187,7 @@ ALL_BT_INTERVALS = ["1m","5m","15m","30m","1h","1d","1wk","1mo"]
 with st.sidebar:
     st.header("⚙️ 參數設定")
     input_tickers     = st.text_input("股票代號（逗號分隔）",
-                                       "QQQ,TSLA,TSLL,SPCX,AAPL,GOOGL,XPEV,NIO,MSFT,NVDA,VST,RKLB,MU,AVGO,NKE,AMZN,ANT,GLD")
+                                       "CVX, AAPL, META, TSM, AMD, WFC, C, XOM, COP")
     selected_period   = st.selectbox("時間範圍",
                                       ["1d","5d","1mo","3mo","6mo","1y","2y","5y","ytd","max"], index=5)
     selected_interval = st.selectbox("資料間隔",
@@ -2178,6 +2239,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 杯柄型態","📈 碟狀帶柄型態",
     "📈 風險偏好上升(QQQ/SPY)","📈 QQQ站上SMA50","📈 殖利率回落利好成長",
     "📈 攻上大關","📈 擊破大關收復",
     "📈 突破前高","📈 突破前高確認",
