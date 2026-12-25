@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 頂部帶量大陰線",
     "📉 風險偏好下降(QQQ/SPY)","📉 QQQ跌破SMA50","📉 殖利率上升壓制成長",
     "📉 擊破大關","📉 攻上大關失守",
     "📉 跌破前低","📉 跌破前低確認",
@@ -1826,6 +1827,45 @@ def _cup_handle_signal(data, idx):
     return "📈 碟狀帶柄型態" if (width >= 60 and depth <= 0.25) else "📈 杯柄型態"
 
 
+def _big_candle_volume_signal(data, idx):
+    """
+    底部帶量上漲的大陽線（看漲）／頂部帶量下跌的大陰線（看跌，書中未寫，是我的對稱延伸）。
+    只使用第 idx 根及之前的數據。
+      位置：前一根收市在近 60 根高低區間的最低 35%（頂部版為最高 35%）
+      停滯：之前 10 根的高低區間 ≤ 3 倍 ATR14（「一度在低點區間停滯」）
+      大陽線：收陽，實體 ≥ 之前 10 根平均實體的 1.5 倍，且 ≥ 0.8 倍 ATR14，實體占全幅 ≥ 60%
+      帶量：成交量 ≥ 之前 5 根均量的 1.5 倍
+    """
+    if idx < 60:
+        return None
+    O, H, L, C, V = (data[c].to_numpy(dtype=float) for c in ("Open", "High", "Low", "Close", "Volume"))
+    if np.isnan([O[idx], H[idx], L[idx], C[idx], V[idx]]).any():
+        return None
+    pc = C[idx-15:idx-1]
+    tr = np.maximum.reduce([H[idx-14:idx] - L[idx-14:idx], np.abs(H[idx-14:idx] - pc), np.abs(L[idx-14:idx] - pc)])
+    atr = np.nanmean(tr)
+    if not atr > 0:
+        return None
+    rng = H[idx] - L[idx]
+    body = C[idx] - O[idx]
+    avg_body = np.nanmean(np.abs(C[idx-10:idx] - O[idx-10:idx]))
+    vol_avg = np.nanmean(V[idx-5:idx])
+    big = (abs(body) >= 1.5 * avg_body and abs(body) >= 0.8 * atr and rng > 0 and abs(body) / rng >= 0.6)
+    surge = vol_avg > 0 and V[idx] >= 1.5 * vol_avg
+    if not (big and surge):
+        return None
+    z_hi, z_lo = np.nanmax(H[idx-60:idx]), np.nanmin(L[idx-60:idx])
+    if z_hi <= z_lo:
+        return None
+    pos = (C[idx-1] - z_lo) / (z_hi - z_lo)
+    stagnant = (np.nanmax(H[idx-10:idx]) - np.nanmin(L[idx-10:idx])) <= 3 * atr
+    if body > 0 and pos <= 0.35 and stagnant:
+        return "📈 底部帶量大陽線"
+    if body < 0 and pos >= 0.65 and stagnant:
+        return "📉 頂部帶量大陰線"
+    return None
+
+
 def _mark_one(row, idx, data, p):
     sigs = []
     macd = row["MACD"]
@@ -2116,6 +2156,10 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_breakout_signals(data, idx))
     # ── 整數大關 ──
     sigs.extend(_round_number_signals(data, idx))
+    # ── 底部帶量大陽線／頂部帶量大陰線 ──
+    _bc = _big_candle_volume_signal(data, idx)
+    if _bc:
+        sigs.append(_bc)
     # ── 杯柄型態 ──
     _ch = _cup_handle_signal(data, idx)
     if _ch:
@@ -2187,7 +2231,7 @@ ALL_BT_INTERVALS = ["1m","5m","15m","30m","1h","1d","1wk","1mo"]
 with st.sidebar:
     st.header("⚙️ 參數設定")
     input_tickers     = st.text_input("股票代號（逗號分隔）",
-                                       "QQQ,TSLA,TSLL,SPCX,AAPL,GOOGL,XPEV,NIO,MSFT,NVDA,VST,RKLB,MU,AVGO,NKE,AMZN,ANT,GLD")
+                                       "CVX, AAPL, META, TSM, AMD, WFC, C, XOM, COP")
     selected_period   = st.selectbox("時間範圍",
                                       ["1d","5d","1mo","3mo","6mo","1y","2y","5y","ytd","max"], index=5)
     selected_interval = st.selectbox("資料間隔",
@@ -2239,6 +2283,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 底部帶量大陽線",
     "📈 杯柄型態","📈 碟狀帶柄型態",
     "📈 風險偏好上升(QQQ/SPY)","📈 QQQ站上SMA50","📈 殖利率回落利好成長",
     "📈 攻上大關","📈 擊破大關收復",
