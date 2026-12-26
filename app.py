@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 跌破9EMA離場","📉 高於9EMA逾15%",
     "📉 頂部帶量大陰線",
     "📉 風險偏好下降(QQQ/SPY)","📉 QQQ跌破SMA50","📉 殖利率上升壓制成長",
     "📉 擊破大關","📉 攻上大關失守",
@@ -853,6 +854,8 @@ def _enrich_data(df: pd.DataFrame, params: dict, mfi_win: int,
 
     df["MACD"], df["Signal_Line"], df["Histogram"] = calculate_macd(df)
     df["RSI"] = calculate_rsi(df)
+    for _sp in (9, 21, 50):                                  # Martin Luk 用的三條 EMA
+        df[f"EMA{_sp}"] = df["Close"].ewm(span=_sp, adjust=False).mean()
     _pc = df["Close"].shift(1)
     df["ATR14"] = pd.concat([df["High"] - df["Low"], (df["High"] - _pc).abs(),
                              (df["Low"] - _pc).abs()], axis=1).max(axis=1) \
@@ -1866,6 +1869,85 @@ def _big_candle_volume_signal(data, idx):
     return None
 
 
+def _swing_setup_signals(data, idx) -> list:
+    """
+    Martin Luk 的三種買法與賣出規則（日線以上較有意義）。只使用第 idx 根及之前的數據。
+    共同前提：股價在 21 EMA 之上且 21 EMA > 50 EMA；止損距離（收市 − 止損價）≤ 5%（書中的上限）。
+
+      📈 首次回調買入：突破新高後的「第一次」回調，回到 9／21 EMA 支撐（且在 AVWAP 之上），
+                      收市突破前一根最高點才買；止損 = 回調低點。
+      📈 整理突破買入：先前大漲，之後整理 ≥8 根、最後幾天縮量且波幅收窄、貼近 9 EMA，
+                      前一根為 Inside Day，今天突破其最高點；止損 = Inside Day 最低點。
+      📈 EP跳空回落買入：5 根內曾出現大幅跳空（≥8%）＋爆量（≥2.5 倍），之後回落但沒有補掉缺口，
+                      今天突破前一根最高點；止損 = 回落低點。
+      📉 跌破9EMA離場：上升趨勢中收市跌破 9 EMA（書中剩餘倉位跟 9 EMA 走）。
+      📉 高於9EMA逾15%：收市首次比 9 EMA 高出 15% 以上（書中「再賣一些」的過度延伸位）。
+    """
+    need = ("Open", "High", "Low", "Close", "Volume", "EMA9", "EMA21", "EMA50", "ATR14")
+    if idx < 70 or any(c not in data.columns for c in need):
+        return []
+    O, H, L, C, V, E9, E21, E50 = (data[c].to_numpy(dtype=float)
+                                   for c in ("Open", "High", "Low", "Close", "Volume", "EMA9", "EMA21", "EMA50"))
+    atr = float(data["ATR14"].iloc[idx - 1])
+    if np.isnan([O[idx], H[idx], L[idx], C[idx], V[idx], E9[idx], E21[idx], E50[idx], atr]).any() or atr <= 0:
+        return []
+    out = []
+    uptrend = C[idx] > E21[idx] and E21[idx] > E50[idx]
+    stop_ok = lambda stop: stop < C[idx] and (C[idx] - stop) / C[idx] <= 0.05
+    trig = H[idx] > H[idx - 1]                                      # 突破前一根最高點
+
+    # ── 買法一：突破後第一次回調 ──
+    if uptrend and trig and C[idx] > E9[idx]:
+        a0 = max(0, idx - 90)
+        base_hi = H[a0:idx-30].max()
+        bo = next((i for i in range(idx - 30, idx - 2) if H[i] > base_hi), None)   # 突破前高的那一根
+        broke = bo is not None                                        # 近 30 根內創了新高
+        first = broke and bool((C[bo:idx] >= E21[bo:idx]).all())      # 突破後從未收破 21 EMA = 第一次回調
+        sup = any(L[i] <= max(E9[i], E21[i]) * 1.01 for i in range(idx - 3, idx))   # 碰到 9／21 EMA 支撐
+        falls = sum(C[i] < C[i-1] for i in range(idx - 3, idx)) >= 2                # 確有回調
+        an = idx - 60 + int(np.argmin(L[idx-60:idx]))                # AVWAP：自近 60 根最低點起算
+        tp = (H[an:idx] + L[an:idx] + C[an:idx]) / 3
+        vsum = V[an:idx].sum()
+        avwap_ok = vsum > 0 and C[idx] > (tp * V[an:idx]).sum() / vsum
+        if broke and first and sup and falls and avwap_ok and stop_ok(min(L[idx-1], L[idx])):
+            out.append("📈 首次回調買入")
+
+    # ── 買法二：整理最後幾天 + Inside Day 突破 ──
+    if uptrend and trig and C[idx] > E9[idx]:
+        w = slice(idx - 8, idx)
+        ran_up = C[idx-9] >= 1.15 * L[idx-49:idx-9].min()
+        tight = (H[w].max() - L[w].min()) <= 3.5 * atr
+        shrink = (V[idx-3:idx].mean() < V[idx-8:idx-3].mean()
+                  and (H[idx-3:idx] - L[idx-3:idx]).mean() < (H[idx-8:idx-3] - L[idx-8:idx-3]).mean())
+        hug = abs(C[idx-1] - E9[idx-1]) <= 0.6 * atr and C[idx-1] > E21[idx-1]
+        inside = H[idx-1] <= H[idx-2] and L[idx-1] >= L[idx-2]
+        if ran_up and tight and shrink and hug and inside and stop_ok(L[idx-1]):
+            out.append("📈 整理突破買入")
+
+    # ── 買法三：EP 跳空，等它回落後突破 ──
+    if trig and C[idx] > O[idx] and C[idx] > E21[idx]:
+        for j in range(idx - 6, idx - 1):
+            if j < 6 or C[j-1] <= 0:
+                continue
+            gap = (O[j] - C[j-1]) / C[j-1]
+            surge = V[j-5:j].mean() > 0 and V[j] >= 2.5 * V[j-5:j].mean()
+            pulled = C[j+1:idx].min() < C[j]
+            held = L[j+1:idx+1].min() > C[j-1]                       # 缺口沒有被補掉
+            if gap >= 0.08 and surge and pulled and held and stop_ok(L[j+1:idx+1].min()):
+                out.append("📈 EP跳空回落買入")
+                break
+
+    # ── 賣出規則 ──
+    if (E9[idx-1] > E21[idx-1] and (C[idx-15:idx] > E9[idx-15:idx]).sum() >= 10
+            and C[idx] < E9[idx] and C[idx-1] >= E9[idx-1]):
+        out.append("📉 跌破9EMA離場")
+    if E9[idx] > 0 and E9[idx-1] > 0:
+        ext, ext_prev = (C[idx] - E9[idx]) / E9[idx], (C[idx-1] - E9[idx-1]) / E9[idx-1]
+        if ext >= 0.15 and ext_prev < 0.15:
+            out.append("📉 高於9EMA逾15%")
+    return out
+
+
 def _mark_one(row, idx, data, p):
     sigs = []
     macd = row["MACD"]
@@ -2156,6 +2238,8 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_breakout_signals(data, idx))
     # ── 整數大關 ──
     sigs.extend(_round_number_signals(data, idx))
+    # ── Martin Luk 三種買法 ──
+    sigs.extend(_swing_setup_signals(data, idx))
     # ── 底部帶量大陽線／頂部帶量大陰線 ──
     _bc = _big_candle_volume_signal(data, idx)
     if _bc:
@@ -2231,7 +2315,7 @@ ALL_BT_INTERVALS = ["1m","5m","15m","30m","1h","1d","1wk","1mo"]
 with st.sidebar:
     st.header("⚙️ 參數設定")
     input_tickers     = st.text_input("股票代號（逗號分隔）",
-                                       "QQQ,TSLA,TSLL,SPCX,AAPL,GOOGL,XPEV,NIO,MSFT,NVDA,VST,RKLB,MU,AVGO,NKE,AMZN,ANT,GLD")
+                                       "CVX, AAPL, META, TSM, AMD, WFC, C, XOM, COP")
     selected_period   = st.selectbox("時間範圍",
                                       ["1d","5d","1mo","3mo","6mo","1y","2y","5y","ytd","max"], index=5)
     selected_interval = st.selectbox("資料間隔",
@@ -2283,6 +2367,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 首次回調買入","📈 整理突破買入","📈 EP跳空回落買入",
     "📈 底部帶量大陽線",
     "📈 杯柄型態","📈 碟狀帶柄型態",
     "📈 風險偏好上升(QQQ/SPY)","📈 QQQ站上SMA50","📈 殖利率回落利好成長",
