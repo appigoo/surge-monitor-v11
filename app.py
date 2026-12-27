@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 PSY超買賣出",
     "📉 跌破9EMA離場","📉 高於9EMA逾15%",
     "📉 頂部帶量大陰線",
     "📉 風險偏好下降(QQQ/SPY)","📉 QQQ跌破SMA50","📉 殖利率上升壓制成長",
@@ -856,6 +857,9 @@ def _enrich_data(df: pd.DataFrame, params: dict, mfi_win: int,
     df["RSI"] = calculate_rsi(df)
     for _sp in (9, 21, 50):                                  # Martin Luk 用的三條 EMA
         df[f"EMA{_sp}"] = df["Close"].ewm(span=_sp, adjust=False).mean()
+    # PSY 心理線：最近 12 根中「收盤高於前一根」的比例（%）
+    df["PSY12"] = (df["Close"] > df["Close"].shift(1)).astype(float).rolling(12).sum() / 12 * 100
+    df.loc[df["Close"].shift(1).isna() | df["Close"].shift(11).isna(), "PSY12"] = np.nan
     _pc = df["Close"].shift(1)
     df["ATR14"] = pd.concat([df["High"] - df["Low"], (df["High"] - _pc).abs(),
                              (df["Low"] - _pc).abs()], axis=1).max(axis=1) \
@@ -1869,6 +1873,25 @@ def _big_candle_volume_signal(data, idx):
     return None
 
 
+def _psy_signals(data, idx) -> list:
+    """PSY 心理線（逆勢震盪指標，書中以日經平均指數為例）。
+    PSY = 最近 12 根中收盤高於前一根的比例。
+      📈 PSY超賣買入：PSY 由 >25% 降到 ≤25%（多數人認定超賣 → 逆勢買進）
+      📉 PSY超買賣出：PSY 由 <75% 升到 ≥75%（多數人認定超買 → 賣出）
+    只在「進入區間的那一根」觸發，避免連續多根重複通知。
+    """
+    if idx < 14 or "PSY12" not in data.columns:
+        return []
+    cur, prev = data["PSY12"].iloc[idx], data["PSY12"].iloc[idx - 1]
+    if not (np.isfinite(cur) and np.isfinite(prev)):
+        return []
+    if cur <= 25 and prev > 25:
+        return ["📈 PSY超賣買入"]
+    if cur >= 75 and prev < 75:
+        return ["📉 PSY超買賣出"]
+    return []
+
+
 def _swing_setup_signals(data, idx) -> list:
     """
     Martin Luk 的三種買法與賣出規則（日線以上較有意義）。只使用第 idx 根及之前的數據。
@@ -2240,6 +2263,8 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_round_number_signals(data, idx))
     # ── Martin Luk 三種買法 ──
     sigs.extend(_swing_setup_signals(data, idx))
+    # ── PSY 心理線 ──
+    sigs.extend(_psy_signals(data, idx))
     # ── 底部帶量大陽線／頂部帶量大陰線 ──
     _bc = _big_candle_volume_signal(data, idx)
     if _bc:
@@ -2367,6 +2392,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 PSY超賣買入",
     "📈 首次回調買入","📈 整理突破買入","📈 EP跳空回落買入",
     "📈 底部帶量大陽線",
     "📈 杯柄型態","📈 碟狀帶柄型態",
