@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 葛蘭碧賣①跌破均線","📉 葛蘭碧賣②反彈再跌破","📉 葛蘭碧賣③反彈不過均線","📉 葛蘭碧賣④急漲乖離回落",
     "📉 PSY超買賣出",
     "📉 跌破9EMA離場","📉 高於9EMA逾15%",
     "📉 頂部帶量大陰線",
@@ -857,6 +858,7 @@ def _enrich_data(df: pd.DataFrame, params: dict, mfi_win: int,
     df["RSI"] = calculate_rsi(df)
     for _sp in (9, 21, 50):                                  # Martin Luk 用的三條 EMA
         df[f"EMA{_sp}"] = df["Close"].ewm(span=_sp, adjust=False).mean()
+    df["MA20"] = df["Close"].rolling(20).mean()              # 葛蘭碧八大法則用 20MA
     # PSY 心理線：最近 12 根中「收盤高於前一根」的比例（%）
     df["PSY12"] = (df["Close"] > df["Close"].shift(1)).astype(float).rolling(12).sum() / 12 * 100
     df.loc[df["Close"].shift(1).isna() | df["Close"].shift(11).isna(), "PSY12"] = np.nan
@@ -1892,6 +1894,59 @@ def _psy_signals(data, idx) -> list:
     return []
 
 
+def _granville_signals(data, idx) -> list:
+    """葛蘭碧八大法則（20MA；斜率＝MA 與 5 根前比較；乖離用 ATR14 衡量）。
+    📈 葛蘭碧買①：MA 之前下彎、現已走平／上揚，收盤向上突破 MA（反轉起漲）
+    📈 葛蘭碧買②：MA 上揚，收盤曾在 2–10 根內跌破 MA，現在重新站回（暫挫再起漲）
+    📈 葛蘭碧買③：MA 上揚，近期曾遠離 MA ≥3%，回檔到 MA 1% 內但收盤沒破，且收陽（順勢買）
+    📈 葛蘭碧買④：MA 下彎，前一根收盤低於 MA ≥3 ATR（超賣），本根收陽反彈但仍在 MA 下（逆勢）
+    📉 葛蘭碧賣①～④ 為上述鏡像。
+    """
+    need = ("Open", "High", "Low", "Close", "MA20", "ATR14")
+    if idx < 40 or any(c not in data.columns for c in need):
+        return []
+    sl = slice(idx - 39, idx + 1)
+    O, H, L, C, M = (data[c].to_numpy(dtype=float)[sl] for c in ("Open", "High", "Low", "Close", "MA20"))
+    atr = float(data["ATR14"].iloc[idx])
+    n = len(C) - 1                       # 目前這根在視窗內的位置
+    if not (np.isfinite(M[n]) and np.isfinite(M[n - 15]) and np.isfinite(atr) and atr > 0):
+        return []
+    out = []
+    tol = 0.002                          # 斜率「走平」容忍度 0.2%
+    rise = M[n] > M[n - 5] * (1 + tol)
+    fall = M[n] < M[n - 5] * (1 - tol)
+    flat_up = M[n] >= M[n - 5] * (1 - tol)
+    flat_dn = M[n] <= M[n - 5] * (1 + tol)
+    was_down = M[n - 5] < M[n - 15]
+    was_up = M[n - 5] > M[n - 15]
+    up_x = C[n - 1] <= M[n - 1] and C[n] > M[n]
+    dn_x = C[n - 1] >= M[n - 1] and C[n] < M[n]
+    below_recent = (C[n - 10:n] < M[n - 10:n]).any()
+    above_recent = (C[n - 10:n] > M[n - 10:n]).any()
+    bull, bear = C[n] > O[n], C[n] < O[n]
+    # ── 買 ──
+    if up_x and was_down and flat_up:
+        out.append("📈 葛蘭碧買①突破均線")
+    if up_x and rise and below_recent and (C[n - 30:n - 10] > M[n - 30:n - 10]).any():
+        out.append("📈 葛蘭碧買②跌破再站回")
+    if (rise and C[n] > M[n] and bull and C[n] > C[n - 1] and not (C[n - 5:n + 1] < M[n - 5:n + 1]).any()
+            and min(L[n - 1], L[n]) <= M[n] * 1.01 and (H[n - 10:n] >= M[n - 10:n] * 1.03).any()):
+        out.append("📈 葛蘭碧買③回檔不破均線")
+    if fall and (M[n - 1] - C[n - 1]) >= 3 * atr and bull and C[n] > C[n - 1] and C[n] < M[n]:
+        out.append("📈 葛蘭碧買④急跌乖離反彈")
+    # ── 賣 ──
+    if dn_x and was_up and flat_dn:
+        out.append("📉 葛蘭碧賣①跌破均線")
+    if dn_x and fall and above_recent and (C[n - 30:n - 10] < M[n - 30:n - 10]).any():
+        out.append("📉 葛蘭碧賣②反彈再跌破")
+    if (fall and C[n] < M[n] and bear and C[n] < C[n - 1] and not (C[n - 5:n + 1] > M[n - 5:n + 1]).any()
+            and max(H[n - 1], H[n]) >= M[n] * 0.99 and (L[n - 10:n] <= M[n - 10:n] * 0.97).any()):
+        out.append("📉 葛蘭碧賣③反彈不過均線")
+    if rise and (C[n - 1] - M[n - 1]) >= 3 * atr and bear and C[n] < C[n - 1] and C[n] > M[n]:
+        out.append("📉 葛蘭碧賣④急漲乖離回落")
+    return out
+
+
 def _swing_setup_signals(data, idx) -> list:
     """
     Martin Luk 的三種買法與賣出規則（日線以上較有意義）。只使用第 idx 根及之前的數據。
@@ -2265,6 +2320,8 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_swing_setup_signals(data, idx))
     # ── PSY 心理線 ──
     sigs.extend(_psy_signals(data, idx))
+    # ── 葛蘭碧八大法則 ──
+    sigs.extend(_granville_signals(data, idx))
     # ── 底部帶量大陽線／頂部帶量大陰線 ──
     _bc = _big_candle_volume_signal(data, idx)
     if _bc:
@@ -2392,6 +2449,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 葛蘭碧買①突破均線","📈 葛蘭碧買②跌破再站回","📈 葛蘭碧買③回檔不破均線","📈 葛蘭碧買④急跌乖離反彈",
     "📈 PSY超賣買入",
     "📈 首次回調買入","📈 整理突破買入","📈 EP跳空回落買入",
     "📈 底部帶量大陽線",
