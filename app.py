@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 道氏下降延續賣出","📉 道氏轉空賣出","📉 跌破200SMA斜率趨緩","📉 MACD熊背離賣出",
     "📉 葛蘭碧賣①跌破均線","📉 葛蘭碧賣②反彈再跌破","📉 葛蘭碧賣③反彈不過均線","📉 葛蘭碧賣④急漲乖離回落",
     "📉 PSY超買賣出",
     "📉 跌破9EMA離場","📉 高於9EMA逾15%",
@@ -1730,6 +1731,81 @@ def _breakout_signals(data, idx) -> list:
     return out
 
 
+def _dow_pivots(H, L, idx, lookback=120, need=3):
+    """已確認（左右各 2 根）的波段高／低點索引，由近到遠，各最多 need 個。只用 idx 及之前數據。"""
+    hi, lo = [], []
+    for i in range(idx - 2, max(2, idx - lookback), -1):
+        # 左側可等高、右側必須嚴格較低（較高），避免同一個頂／底因等值被重複計成兩個轉折
+        if len(hi) < need and H[i] >= H[i-2:i].max() and H[i] > H[i+1:i+3].max():
+            hi.append(i)
+        if len(lo) < need and L[i] <= L[i-2:i].min() and L[i] < L[i+1:i+3].min():
+            lo.append(i)
+        if len(hi) >= need and len(lo) >= need:
+            break
+    return hi, lo
+
+
+def _dow_signals(data, idx) -> list:
+    """
+    道氏理論（高點低點結構）＋ 200SMA ＋ MACD 背離。
+    令最近三個波段高點 h0<-h1<-h2（時間先後）、低點 l0<-l1<-l2。
+      📈 道氏上升延續買入：h2>h1 且 l2>l1（高點、低點皆抬高＝上升趨勢），收市首次突破 h2
+      📉 道氏下降延續賣出：h2<h1 且 l2<l1（下降趨勢），收市首次跌破 l2
+      📈 道氏轉多買入：先前下降（h1<h0 且 l1<l0），低點不再下探（l2≥l1），收市首次突破 h2（書 圖24 下）
+      📉 道氏轉空賣出：先前上升（h1>h0 且 l1>l0），高點無法再創新高（h2≤h1），收市首次跌破 l2
+                       （書 圖23「遲遲無法突破前高、反而跌破前低」；轉多的鏡像）
+      📈 突破200SMA斜率趨緩：下降趨勢後收市向上突破 200SMA（前 5 根都在其下，避免來回穿越重複觸發），且 200SMA 斜率已趨緩（書 圖25）
+      📉 跌破200SMA斜率趨緩：上升趨勢後的鏡像（我的對稱延伸）
+      📈 MACD牛背離買入：價格創較低的低點、MACD 卻較高，在第二個低點確認的那一根觸發（書 圖26）
+      📉 MACD熊背離賣出：鏡像
+    """
+    out = []
+    if idx < 15 or not all(c in data.columns for c in ("High", "Low", "Close")):
+        return out
+    H, L, C = (data[c].to_numpy(dtype=float) for c in ("High", "Low", "Close"))
+    hi, lo = _dow_pivots(H, L, idx)
+    if len(hi) >= 3 and len(lo) >= 3:
+        p2, p1, p0 = hi; q2, q1, q0 = lo           # p2 最近
+        h2, h1, h0 = H[p2], H[p1], H[p0]
+        l2, l1, l0 = L[q2], L[q1], L[q0]
+        up_brk = C[idx] > h2 and (C[p2+1:idx] <= h2).all()
+        dn_brk = C[idx] < l2 and (C[q2+1:idx] >= l2).all()
+        if up_brk:
+            if h2 > h1 and l2 > l1:
+                out.append("📈 道氏上升延續買入")
+            elif h1 < h0 and l1 < l0 and l2 >= l1:
+                out.append("📈 道氏轉多買入")
+        if dn_brk:
+            if h2 < h1 and l2 < l1:
+                out.append("📉 道氏下降延續賣出")
+            elif h1 > h0 and l1 > l0 and h2 <= h1:
+                out.append("📉 道氏轉空賣出")
+    # ── 200SMA ──
+    if idx >= 270 and "SMA200" in data.columns:
+        S = data["SMA200"].to_numpy(dtype=float)
+        if np.isfinite(S[idx]) and np.isfinite(S[idx-1]) and np.isfinite(S[idx-60]):
+            slope = S[idx] / S[idx-20] - 1                     # 近 20 根斜率
+            was_dn = S[idx-20] < S[idx-60] * 0.99              # 之前明顯下彎
+            was_up = S[idx-20] > S[idx-60] * 1.01
+            if (C[idx-5:idx] <= S[idx-5:idx]).all() and C[idx] > S[idx] and was_dn and slope > -0.01:
+                out.append("📈 突破200SMA斜率趨緩")
+            if (C[idx-5:idx] >= S[idx-5:idx]).all() and C[idx] < S[idx] and was_up and slope < 0.01:
+                out.append("📉 跌破200SMA斜率趨緩")
+    # ── MACD 背離（在第二個轉折剛確認的那一根觸發）──
+    if "MACD" in data.columns and idx >= 20:
+        M = data["MACD"].to_numpy(dtype=float)
+        hi2, lo2 = _dow_pivots(H, L, idx, 80, 2)
+        if len(lo2) >= 2 and lo2[0] == idx - 2 and np.isfinite(M[lo2[0]]) and np.isfinite(M[lo2[1]]):
+            a, b = lo2[0], lo2[1]
+            if L[a] < L[b] and M[a] > M[b] and M[b] < 0 and a - b >= 5:
+                out.append("📈 MACD牛背離買入")
+        if len(hi2) >= 2 and hi2[0] == idx - 2 and np.isfinite(M[hi2[0]]) and np.isfinite(M[hi2[1]]):
+            a, b = hi2[0], hi2[1]
+            if H[a] > H[b] and M[a] < M[b] and M[b] > 0 and a - b >= 5:
+                out.append("📉 MACD熊背離賣出")
+    return out
+
+
 def _round_cross(H, L, C, j, up):
     """
     整數大關穿越（只用 j 及之前的數據）。
@@ -2322,6 +2398,8 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_psy_signals(data, idx))
     # ── 葛蘭碧八大法則 ──
     sigs.extend(_granville_signals(data, idx))
+    # ── 道氏理論 ──
+    sigs.extend(_dow_signals(data, idx))
     # ── 底部帶量大陽線／頂部帶量大陰線 ──
     _bc = _big_candle_volume_signal(data, idx)
     if _bc:
@@ -2449,6 +2527,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 道氏上升延續買入","📈 道氏轉多買入","📈 突破200SMA斜率趨緩","📈 MACD牛背離買入",
     "📈 葛蘭碧買①突破均線","📈 葛蘭碧買②跌破再站回","📈 葛蘭碧買③回檔不破均線","📈 葛蘭碧買④急跌乖離反彈",
     "📈 PSY超賣買入",
     "📈 首次回調買入","📈 整理突破買入","📈 EP跳空回落買入",
