@@ -1150,6 +1150,77 @@ def send_email_alert(ticker: str, price_pct: float, volume_pct: float, active_si
 #  BACKTEST: combination win-rate
 # ═════════════════════════════════════════════════════════════════════════════
 
+# ═════════════════════════════════════════════════════════════════════════════
+#  勝率準則（共用引擎）：持有根數 N、進場時點、單邊成本 — 勝率表／組合回測／逐筆回測共用
+#  預設值（N=1、信號收盤進場、成本 0）與舊算法完全相同。
+# ═════════════════════════════════════════════════════════════════════════════
+WR_ENTRY_CLOSE = "信號收盤進場"
+WR_ENTRY_OPEN  = "下一根開盤進場"
+
+
+def _entry_exit(open_arr, close_arr, hold_n: int = 1, entry_mode: str = WR_ENTRY_CLOSE):
+    """
+    回傳 (進場價, 出場價, 有效遮罩)，長度皆與資料相同。
+      信號收盤進場：進場 = Close[t]，出場 = Close[t+N]
+      下一根開盤進場：進場 = Open[t+1]，出場 = Close[t+N]（N=1 即下一根的開→收）
+    出場那根不存在（資料尾端）的信號視為無效，不計入。
+    """
+    o = np.asarray(open_arr, dtype=float)
+    c = np.asarray(close_arr, dtype=float)
+    n_bar = len(c)
+    hold_n = max(1, int(hold_n))
+    exit_ = np.full(n_bar, np.nan)
+    if n_bar > hold_n:
+        exit_[:n_bar - hold_n] = c[hold_n:]
+    if entry_mode == WR_ENTRY_OPEN:
+        entry = np.full(n_bar, np.nan)
+        if n_bar > 1:
+            entry[:-1] = o[1:]
+    else:
+        entry = c.copy()
+    valid = np.isfinite(entry) & np.isfinite(exit_) & (entry > 0)
+    return entry, exit_, valid
+
+
+def _net_returns(entry, exit_, cost_bp: float = 0.0):
+    """回傳 (做多淨報酬, 做空淨報酬)，皆為小數；成本為單邊 bp，來回扣 2 次。"""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gross = exit_ / entry - 1.0
+    c2 = 2.0 * float(cost_bp) / 1e4
+    return gross - c2, -gross - c2
+
+
+def _signal_winrate_rows(data: "pd.DataFrame", hold_n: int, entry_mode: str, cost_bp: float) -> list:
+    """逐個信號的勝率列（勝 = 扣成本後淨報酬 > 0）；基準 = 同準則下不論信號的平均勝率。"""
+    if data.empty or "異動標記" not in data.columns:
+        return []
+    entry, exit_, valid = _entry_exit(data["Open"], data["Close"], hold_n, entry_mode)
+    r_long, r_short = _net_returns(entry, exit_, cost_bp)
+    win_long  = np.where(valid, r_long > 0, False)
+    win_short = np.where(valid, r_short > 0, False)
+    if not valid.any():
+        return []
+    base_long  = float(win_long[valid].mean() * 100)
+    base_short = float(win_short[valid].mean() * 100)
+    all_s, sig_index, onehot = _build_onehot(data)
+    rows = []
+    for sig in all_s:
+        mask = onehot[:, sig_index[sig]] & valid
+        n = int(mask.sum())
+        if n == 0:
+            continue
+        is_sell = sig in SELL_SIGNALS
+        win = win_short if is_sell else win_long
+        ret = (r_short if is_sell else r_long)[mask]
+        wr = float(win[mask].mean() * 100)
+        bs = base_short if is_sell else base_long
+        rows.append({"信號": sig, "方向": "做空" if is_sell else "做多",
+                     "勝率(%)": round(wr, 1), "基準(%)": round(bs, 1),
+                     "超額(pp)": round(wr - bs, 1), "平均報酬(%)": round(float(ret.mean() * 100), 3),
+                     "次數": n})
+    return rows
+
+
 def _calc_wr(sub_next_up: "np.ndarray", is_sell: bool) -> float:
     """
     Helper: compute win rate from a boolean array of next-bar direction.
@@ -1163,7 +1234,7 @@ def _calc_wr(sub_next_up: "np.ndarray", is_sell: bool) -> float:
 
 
 def _calc_avg_pnl(close_arr: "np.ndarray", next_close_arr: "np.ndarray",
-                  mask: "np.ndarray", is_sell: bool) -> float:
+                  mask: "np.ndarray", is_sell: bool, cost_pct: float = 0.0) -> float:
     """
     計算命中該組合的所有K線的平均每筆盈虧(%)。
     """
@@ -1175,6 +1246,7 @@ def _calc_avg_pnl(close_arr: "np.ndarray", next_close_arr: "np.ndarray",
     pnl    = (nc - c) / safe_c * 100
     if is_sell:
         pnl = -pnl
+    pnl = pnl - cost_pct                       # 來回成本（%）
     valid = pnl[~np.isnan(pnl)]
     return round(float(valid.mean()), 2) if len(valid) > 0 else 0.0
 
@@ -1234,19 +1306,22 @@ def _prefilter_signals(all_s: list, sig_index: dict,
 class _BtCtx:
     """回測共用預計算物件，由 _build_bt_ctx 建立，傳入三個維度函數。"""
     __slots__ = ("close_arr","next_close_arr","next_up","next_dn","valid",
-                 "all_s","sig_index","onehot","cand_s")
+                 "all_s","sig_index","onehot","cand_s","cost_pct")
 
 
-def _build_bt_ctx(df: "pd.DataFrame", min_occ: int) -> "_BtCtx":
+def _build_bt_ctx(df: "pd.DataFrame", min_occ: int, hold_n: int = 1,
+                  entry_mode: str = WR_ENTRY_CLOSE, cost_bp: float = 0.0) -> "_BtCtx":
     """
     SPEED: 預計算所有維度共用的 numpy 陣列與 one-hot 矩陣，只算一次。
     """
     ctx = _BtCtx()
-    ctx.close_arr      = df["Close"].to_numpy()
-    ctx.next_close_arr = df["Close"].shift(-1).to_numpy()
-    ctx.next_up        = (ctx.next_close_arr > ctx.close_arr)
-    ctx.next_dn        = (ctx.next_close_arr < ctx.close_arr)
-    ctx.valid          = ~np.isnan(ctx.next_close_arr)   # FIX BUG-02
+    # close_arr / next_close_arr 在此代表「進場價 / 出場價」（預設仍是 Close[t] / Close[t+1]）
+    ctx.close_arr, ctx.next_close_arr, ctx.valid = _entry_exit(
+        df["Open"], df["Close"], hold_n, entry_mode)
+    _rl, _rs = _net_returns(ctx.close_arr, ctx.next_close_arr, cost_bp)
+    ctx.next_up        = np.where(ctx.valid, _rl > 0, False)   # 勝 = 扣成本後淨報酬 > 0
+    ctx.next_dn        = np.where(ctx.valid, _rs > 0, False)
+    ctx.cost_pct       = 2.0 * float(cost_bp) / 100.0          # 來回成本（%）
     ctx.all_s, ctx.sig_index, ctx.onehot = _build_onehot(df)
     ctx.cand_s = _prefilter_signals(
         ctx.all_s, ctx.sig_index, ctx.onehot, ctx.valid, min_occ
@@ -1281,7 +1356,7 @@ def _base_signal_combos(df: "pd.DataFrame", min_combo: int, max_combo: int,
                 "K線形態":     "—",
                 "信號數量":    r,
                 "勝率(%)":     round(_calc_wr((ctx.next_dn if is_sell else ctx.next_up)[mask], is_sell), 1),
-                "平均盈虧(%)": _calc_avg_pnl(ctx.close_arr, ctx.next_close_arr, mask, is_sell),
+                "平均盈虧(%)": _calc_avg_pnl(ctx.close_arr, ctx.next_close_arr, mask, is_sell, ctx.cost_pct),
                 "出現次數":    n_hit,
                 "方向":        "做空" if is_sell else "做多",
             })
@@ -1327,7 +1402,7 @@ def _signal_x_volume_combos(df: "pd.DataFrame", min_combo: int, max_combo: int,
                     "K線形態":     "—",
                     "信號數量":    r,
                     "勝率(%)":     round(_calc_wr((ctx.next_dn if is_sell else ctx.next_up)[mask], is_sell), 1),
-                    "平均盈虧(%)": _calc_avg_pnl(ctx.close_arr, ctx.next_close_arr, mask, is_sell),
+                    "平均盈虧(%)": _calc_avg_pnl(ctx.close_arr, ctx.next_close_arr, mask, is_sell, ctx.cost_pct),
                     "出現次數":    n_hit,
                     "方向":        "做空" if is_sell else "做多",
                 })
@@ -1374,7 +1449,7 @@ def _signal_x_kline_combos(df: "pd.DataFrame", min_combo: int, max_combo: int,
                     "K線形態":     kl,
                     "信號數量":    r,
                     "勝率(%)":     round(_calc_wr((ctx.next_dn if is_sell else ctx.next_up)[mask], is_sell), 1),
-                    "平均盈虧(%)": _calc_avg_pnl(ctx.close_arr, ctx.next_close_arr, mask, is_sell),
+                    "平均盈虧(%)": _calc_avg_pnl(ctx.close_arr, ctx.next_close_arr, mask, is_sell, ctx.cost_pct),
                     "出現次數":    n_hit,
                     "方向":        "做空" if is_sell else "做多",
                 })
@@ -1389,11 +1464,16 @@ def _detailed_backtest(df: "pd.DataFrame",
                        vol_filter: str = "—",
                        kline_filter: str = "—",
                        direction: str = "做多",
-                       hold_bars: int = 1) -> "pd.DataFrame":
+                       hold_bars: int = 1,
+                       entry_mode: str = WR_ENTRY_OPEN,
+                       cost_bp: float = 0.0) -> "pd.DataFrame":
     """
     對單一信號組合逐筆展開所有交易記錄，計算每筆盈虧。
-
-    FIX v3.0: 進場價改用信號出現後的下一根 K 線開盤價（更貼近真實交易）。
+    進出場定義與勝率表／組合回測共用（見 _entry_exit）：
+      下一根開盤進場：進場 Open[t+1]，出場 Close[t+N]
+      信號收盤進場  ：進場 Close[t]，  出場 Close[t+N]
+    FIX: 原本出場是 entry_i + N（比勝率表多持一根），現已對齊：持有 N 根即出場於信號後第 N 根收盤。
+    cost_bp 為單邊成本（bp），來回扣兩次；勝負以扣成本後的淨盈虧 > 0 判定。
     """
     if df.empty or "異動標記" not in df.columns:
         return pd.DataFrame()
@@ -1417,12 +1497,12 @@ def _detailed_backtest(df: "pd.DataFrame",
 
     records = []
     for i in hit_idx:
-        # FIX BUG-08: 信號在第 i 根確認後，下一根 (i+1) 開盤進場
-        entry_i = i + 1
+        # FIX BUG-08: 信號在第 i 根確認後，下一根 (i+1) 開盤進場（或信號收盤進場）
+        entry_i = i + 1 if entry_mode == WR_ENTRY_OPEN else i
         if entry_i >= len(df):
             continue  # 信號出現在最後一根，無法進場
 
-        exit_i = entry_i + hold_bars
+        exit_i = i + hold_bars
         if exit_i >= len(df):
             continue  # 無出場K線
 
@@ -1430,8 +1510,7 @@ def _detailed_backtest(df: "pd.DataFrame",
         entry_bar  = df.iloc[entry_i]  # 實際進場那根
         exit_bar   = df.iloc[exit_i]
 
-        # 進場價 = 下一根開盤（信號確認後最早可執行的價格）
-        entry_price = float(entry_bar["Open"])
+        entry_price = float(entry_bar["Open"] if entry_mode == WR_ENTRY_OPEN else entry_bar["Close"])
         exit_price  = float(exit_bar["Close"])
 
         if entry_price <= 0:
@@ -1439,10 +1518,10 @@ def _detailed_backtest(df: "pd.DataFrame",
 
         if direction == "做多":
             pnl_pct  = (exit_price - entry_price) / entry_price * 100
-            win      = exit_price > entry_price
         else:
             pnl_pct  = (entry_price - exit_price) / entry_price * 100
-            win      = exit_price < entry_price
+        pnl_pct -= 2.0 * float(cost_bp) / 100.0     # 來回成本（%）
+        win = pnl_pct > 0
 
         # RSI / MACD at signal bar (not entry bar)
         entry_rsi  = round(float(signal_bar.get("RSI",  float("nan"))), 1)
@@ -1451,7 +1530,7 @@ def _detailed_backtest(df: "pd.DataFrame",
         entry_kl   = signal_bar.get("K線形態",    "—")
 
         # High / Low in the holding period
-        hold_slice      = df.iloc[entry_i : exit_i + 1]
+        hold_slice      = df.iloc[(entry_i if entry_mode == WR_ENTRY_OPEN else entry_i + 1) : exit_i + 1]
         max_high        = float(hold_slice["High"].max()) if not hold_slice.empty else exit_price
         min_low         = float(hold_slice["Low"].min())  if not hold_slice.empty else exit_price
 
@@ -1472,6 +1551,7 @@ def _detailed_backtest(df: "pd.DataFrame",
             "進場時間":    str(entry_dt)[:19],
             "出場時間":    str(exit_dt)[:19],
             "持倉根數":    hold_bars,
+            "進場方式":    entry_mode,
             "進場價":      round(entry_price, 4),
             "出場價":      round(exit_price,  4),
             "方向":        direction,
@@ -1553,9 +1633,10 @@ def _summary_stats(detail_df: "pd.DataFrame") -> dict:
     }
 
 def backtest_signal_combinations(df: "pd.DataFrame", min_combo=2,
-                                  max_combo=4, min_occ=3) -> "pd.DataFrame":
+                                  max_combo=4, min_occ=3, hold_n=1,
+                                  entry_mode=WR_ENTRY_CLOSE, cost_bp=0.0) -> "pd.DataFrame":
     """保留舊介面相容。FIX P2-#6: 傳入預計算 ctx 避免重複建 onehot。"""
-    _ctx = _build_bt_ctx(df, min_occ)
+    _ctx = _build_bt_ctx(df, min_occ, hold_n, entry_mode, cost_bp)
     return _base_signal_combos(df, min_combo, max_combo, min_occ, _ctx=_ctx)
 
 
@@ -2569,6 +2650,24 @@ with st.sidebar:
         help="同一股票、同一週期的同一個信號／條件，在這段秒數內只會推送一次；"
              "時間過後如果信號仍然成立，會再推送。範圍 1–3600 秒。",
     )
+    with st.expander("⚙️ 勝率準則（進階）", expanded=False):
+        st.caption("預設 = 信號收盤進場、持有 1 根、無成本（與舊版相同）。"
+                   "勝率表、組合回測、逐筆回測共用這組設定。")
+        _wr_holds = st.multiselect("持有根數 N（可多選）", [1, 2, 3, 5, 10, 20],
+                                   default=[1], key="wr_holds",
+                                   help="信號後持有 N 根，在第 N 根收盤出場。多選時主表用「主要持有期」，其餘列在對照表。")
+        if not _wr_holds:
+            _wr_holds = [1]
+        _wr_holds = sorted(int(x) for x in _wr_holds)
+        _wr_primary = st.selectbox("主要持有期（主表、圖表、組合回測用）", _wr_holds,
+                                   key="wr_primary")
+        _wr_entry = st.radio("進場時點", [WR_ENTRY_CLOSE, WR_ENTRY_OPEN], key="wr_entry",
+                             help="信號收盤進場：以信號那根的收盤價進場（實盤通常成交不到）；"
+                                  "下一根開盤進場：更貼近實際可執行價。")
+        _wr_cost = st.number_input("單邊成本（bp）", 0.0, 200.0, 0.0, 0.5, key="wr_cost",
+                                   help="手續費加滑價，1 bp = 0.01%。來回扣兩次；勝 = 扣成本後淨報酬 > 0。")
+    WR_CFG = {"holds": _wr_holds, "primary": int(_wr_primary),
+              "entry": _wr_entry, "cost_bp": float(_wr_cost)}
 
 # ── 每支股票預設條件表 ─────────────────────────────────────────────────────────
 # ── 每支股票預設條件表 ─────────────────────────────────────────────────────────
@@ -2727,6 +2826,9 @@ def _run_backtest_for_ticker(
     min_combo: int,
     max_combo: int,
     min_occ: int,
+    hold_n: int = 1,
+    entry_mode: str = WR_ENTRY_CLOSE,
+    cost_bp: float = 0.0,
 ) -> "tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, int] | tuple[None,None,None,str]":
     """
     對單支股票執行完整回測流程。
@@ -2767,7 +2869,7 @@ def _run_backtest_for_ticker(
 
         _kw = dict(min_combo=min_combo, max_combo=max_combo, min_occ=min_occ)
         # SPEED: 建一次共用預計算物件，三個維度函數共享，避免重複建 one-hot 矩陣
-        _ctx = _build_bt_ctx(bt_data, min_occ)
+        _ctx = _build_bt_ctx(bt_data, min_occ, hold_n, entry_mode, cost_bp)
         df_sig = _base_signal_combos(bt_data, **_kw, _ctx=_ctx)
         df_vol = _signal_x_volume_combos(bt_data, **_kw, _ctx=_ctx)
         df_kl  = _signal_x_kline_combos(bt_data, **_kw, _ctx=_ctx)
@@ -3747,44 +3849,32 @@ for tab_idx, ticker in enumerate(selected_tickers):
 
             # ── Signal success rate ────────────────────────────────────────────
             st.subheader(f"📊 {ticker} 各信號勝率")
-            data["_next_up"]  = data["Close"].shift(-1) > data["Close"]
-            data["_next_dn"]  = data["Close"].shift(-1) < data["Close"]
-            sr_rows = []
-            # 基準勝率：同一數據中「任意一根 K 線之後下一根收高／收低」的比例
-            _valid_next = data["Close"].shift(-1).notna()
-            _base_up = float(data.loc[_valid_next, "_next_up"].mean() * 100) if _valid_next.any() else 0.0
-            _base_dn = float(data.loc[_valid_next, "_next_dn"].mean() * 100) if _valid_next.any() else 0.0
-            all_sigs_found = set()
-            for marks in data["異動標記"].dropna():
-                for s in str(marks).split(", "):
-                    if s.strip() and "🔥" not in s:   # 🔥 名稱帶動態數字且無方向，不單獨統計
-                        all_sigs_found.add(s.strip())
-            for sig in sorted(all_sigs_found):
-                sub = data[data["異動標記"].fillna("").apply(lambda m: sig in str(m).split(", "))]
-                # FIX BUG-02: 排除最後一根（shift(-1) NaN）
-                # FIX: 必須用整份數據判斷「有無下一根」；原本在 sub 內 shift，
-                # 會誤刪最近一個信號，而真正的最後一根卻保留（記為失敗）
-                sub = sub[data["Close"].shift(-1).reindex(sub.index).notna()] if len(sub) > 0 else sub
-                n   = len(sub)
-                if n == 0:
-                    continue
-                if sig in SELL_SIGNALS:
-                    ok = sub["_next_dn"].sum(); dir_ = "做空"
-                else:
-                    ok = sub["_next_up"].sum(); dir_ = "做多"
-                wr = ok / n * 100
-                _bs = _base_dn if dir_ == "做空" else _base_up
-                sr_rows.append({"信號":sig,"方向":dir_,"勝率(%)":round(wr, 1),
-                                "基準(%)":round(_bs, 1),"超額(pp)":round(wr - _bs, 1),"次數":n})
+            sr_rows = _signal_winrate_rows(data, WR_CFG["primary"], WR_CFG["entry"], WR_CFG["cost_bp"])
             if sr_rows:
                 sr_df = pd.DataFrame(sr_rows).sort_values("勝率(%)", ascending=False)
-                st.caption("勝率 = 下一根收市方向正確的比例；基準 = 不論信號，同方向的平均比例；"
+                st.caption(f"準則：{WR_CFG['entry']}，持有 {WR_CFG['primary']} 根，單邊成本 {WR_CFG['cost_bp']:g} bp。"
+                           "勝率 = 扣成本後淨報酬 > 0 的比例；基準 = 同準則下不論信號、同方向的平均比例；"
                            "次數少於 30 的勝率誤差很大，請勿單獨依賴。")
                 st.dataframe(sr_df, use_container_width=True,
                              column_config={"信號": st.column_config.TextColumn(width="large"),
+                                            "平均報酬(%)": st.column_config.NumberColumn(format="%+.3f"),
                                             "勝率(%)": st.column_config.NumberColumn(format="%.1f%%"),
                                             "基準(%)": st.column_config.NumberColumn(format="%.1f%%"),
                                             "超額(pp)": st.column_config.NumberColumn(format="%+.1f")})
+
+                if len(WR_CFG["holds"]) > 1:
+                    with st.expander("🔀 多持有期對照（勝率／超額／次數）", expanded=False):
+                        _cmp = None
+                        for _hn in WR_CFG["holds"]:
+                            _r = pd.DataFrame(_signal_winrate_rows(data, _hn, WR_CFG["entry"], WR_CFG["cost_bp"]))
+                            if _r.empty:
+                                continue
+                            _r = _r.set_index("信號")[["方向", "勝率(%)", "超額(pp)", "次數"]]
+                            _r.columns = ["方向" if c == "方向" else f"{c}@{_hn}根" for c in _r.columns]
+                            _cmp = _r if _cmp is None else _cmp.join(_r.drop(columns=["方向"]), how="outer")
+                        if _cmp is not None:
+                            st.dataframe(_cmp.reset_index(), use_container_width=True)
+                            st.caption("同一信號在不同持有期的表現；若只在某一個 N 好看、其餘都不顯著，多半是雜訊。")
 
                 # ── 勝率圖像化總覽 ────────────────────────────────────────────
                 st.subheader(f"🖼️ {ticker} 勝率圖像化總覽")
@@ -4226,6 +4316,8 @@ for tab_idx, ticker in enumerate(selected_tickers):
                             _dsig, _dvol, _dkl, _n_or_err = _run_backtest_for_ticker(
                                 tk=ticker, period=bt_period, interval=bt_interval,
                                 min_combo=int(bt_min), max_combo=int(bt_max), min_occ=int(bt_occ),
+                                hold_n=WR_CFG["primary"], entry_mode=WR_CFG["entry"],
+                                cost_bp=WR_CFG["cost_bp"],
                             )
                             if _dsig is None:
                                 st.warning(f"回測失敗：{_n_or_err}"); st.stop()
@@ -4327,14 +4419,16 @@ for tab_idx, ticker in enumerate(selected_tickers):
                             _sel_idx = _combo_choices.index(_sel)
                             _sel_row = _source_df.iloc[_sel_idx]
 
-                            _hold_bars = st.number_input("持倉根數", 1, 20, 1, 1, key=f"hold_{dim_key}_{ticker}")
+                            _hold_bars = st.number_input("持倉根數", 1, 20, int(WR_CFG["primary"]), 1,
+                                                         key=f"hold_{dim_key}_{ticker}")
 
-                            # FIX BUG-09: 提示勝率計算差異
-                            if _hold_bars > 1:
+                            # 進出場準則與側邊欄「勝率準則」共用；持倉根數與主要持有期不同時提醒
+                            if int(_hold_bars) != int(WR_CFG["primary"]):
                                 st.caption(
-                                    f"⚠️ 勝率表基於「1 根K線後」計算，此處使用 **{_hold_bars} 根**持倉，"
-                                    "實際勝率可能不同。"
+                                    f"⚠️ 組合回測勝率表用持有 **{WR_CFG['primary']} 根**，此處用 **{_hold_bars} 根**，"
+                                    "兩邊勝率不能直接比較。"
                                 )
+                            st.caption(f"進場：{WR_CFG['entry']}；單邊成本 {WR_CFG['cost_bp']:g} bp（側邊欄可改）。")
 
                             if st.button("📊 展開逐筆記錄", key=f"detail_btn_{dim_key}_{ticker}"):
                                 _bt_raw = st.session_state.get(f"bt_raw_data_{ticker}")
@@ -4349,6 +4443,8 @@ for tab_idx, ticker in enumerate(selected_tickers):
                                         kline_filter  = _sel_row.get("K線形態","—"),
                                         direction     = _sel_row.get("方向","做多"),
                                         hold_bars     = int(_hold_bars),
+                                        entry_mode    = WR_CFG["entry"],
+                                        cost_bp       = WR_CFG["cost_bp"],
                                     )
 
                                 if _detail.empty:
