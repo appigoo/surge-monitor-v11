@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 均線糾結向下跌破","📉 均線空頭排列","📉 空頭排列反彈賣出",
     "📉 道氏下降延續賣出","📉 道氏轉空賣出","📉 跌破200SMA斜率趨緩","📉 MACD熊背離賣出",
     "📉 葛蘭碧賣①跌破均線","📉 葛蘭碧賣②反彈再跌破","📉 葛蘭碧賣③反彈不過均線","📉 葛蘭碧賣④急漲乖離回落",
     "📉 PSY超買賣出",
@@ -860,6 +861,8 @@ def _enrich_data(df: pd.DataFrame, params: dict, mfi_win: int,
     for _sp in (9, 21, 50):                                  # Martin Luk 用的三條 EMA
         df[f"EMA{_sp}"] = df["Close"].ewm(span=_sp, adjust=False).mean()
     df["MA20"] = df["Close"].rolling(20).mean()              # 葛蘭碧八大法則用 20MA
+    for _mp in (5, 10, 30):                                  # 均線排列／糾結（MA5/10/20/30）
+        df[f"MA{_mp}"] = df["Close"].rolling(_mp).mean()
     # PSY 心理線：最近 12 根中「收盤高於前一根」的比例（%）
     df["PSY12"] = (df["Close"] > df["Close"].shift(1)).astype(float).rolling(12).sum() / 12 * 100
     df.loc[df["Close"].shift(1).isna() | df["Close"].shift(11).isna(), "PSY12"] = np.nan
@@ -2051,6 +2054,65 @@ def _psy_signals(data, idx) -> list:
     return []
 
 
+def _ma_cluster_signals(data, idx) -> list:
+    """
+    均線糾結 → 突破 → 多頭排列（QQQ 1 分線圖：長時間橫盤、MA5/10/20/30 纏在一起，
+    之後放量上攻、均線依序散開成多頭排列，再回踩均線不破）。用 SMA 5/10/20/30 與 ATR14。
+      📈 均線糾結向上突破：前 30 根（不含最近 3 根）中 ≥80% 的 K 線四條均線間距 ≤0.6 ATR，
+                           盤整箱體高低差 ≤6 ATR；最近 3 根收市都未越過箱頂，本根收市首次突破箱頂，
+                           且 MA5>MA10>MA20（開始散開）
+      📉 均線糾結向下跌破：鏡像（書圖只有向上，這是我的對稱延伸）
+      📈 均線多頭排列：MA5>MA10>MA20>MA30 且四條均線都比 3 根前高，收市在 MA20 之上；
+                       只在「進入排列的那一根」觸發（前 5 根不能已是排列）
+      📉 均線空頭排列：鏡像
+      📈 多頭排列回踩買入：近 15 根內曾是完整多頭排列，且 MA10>MA20>MA30 已維持 5 根，MA20 上揚，本根最低價回到 MA20 附近（≤ MA20+0.25 ATR），
+                           收市站回 MA20 之上且收陽
+      📉 空頭排列反彈賣出：鏡像
+    """
+    need = ("Open", "High", "Low", "Close", "MA5", "MA10", "MA20", "MA30", "ATR14")
+    K = 30
+    if idx < K + 40 or any(c not in data.columns for c in need):
+        return []
+    sl = slice(idx - K - 9, idx + 1)
+    O, H, L, C, M5, M10, M20, M30 = (data[c].to_numpy(dtype=float)[sl]
+                                     for c in ("Open", "High", "Low", "Close", "MA5", "MA10", "MA20", "MA30"))
+    atr = float(data["ATR14"].iloc[idx])
+    n = len(C) - 1
+    if not (np.isfinite(atr) and atr > 0 and np.isfinite(M30[n - K - 3:]).all()):
+        return []
+    out = []
+    mas = np.vstack([M5, M10, M20, M30])
+    spread = mas.max(axis=0) - mas.min(axis=0)
+    up_al = (M5 > M10) & (M10 > M20) & (M20 > M30)
+    dn_al = (M5 < M10) & (M10 < M20) & (M20 < M30)
+    # ── 糾結後突破 ──
+    w = slice(n - K - 3, n - 3)                       # 盤整窗（不含最近 3 根）
+    tangled = (spread[w] <= 0.6 * atr).mean() >= 0.8
+    box_hi, box_lo = H[w].max(), L[w].min()
+    if tangled and (box_hi - box_lo) <= 6 * atr:
+        if C[n] > box_hi and (C[n - 3:n] <= box_hi).all() and M5[n] > M10[n] > M20[n]:
+            out.append("📈 均線糾結向上突破")
+        if C[n] < box_lo and (C[n - 3:n] >= box_lo).all() and M5[n] < M10[n] < M20[n]:
+            out.append("📉 均線糾結向下跌破")
+    # ── 排列 ──
+    rising  = all(m[n] > m[n - 3] for m in (M5, M10, M20, M30))
+    falling = all(m[n] < m[n - 3] for m in (M5, M10, M20, M30))
+    if up_al[n] and rising and C[n] > M20[n] and not up_al[n - 5:n].any():
+        out.append("📈 均線多頭排列")
+    if dn_al[n] and falling and C[n] < M20[n] and not dn_al[n - 5:n].any():
+        out.append("📉 均線空頭排列")
+    # ── 排列中回踩／反彈 ──
+    mid_up = (M10 > M20) & (M20 > M30)               # 回踩時 MA5 常跌到 MA10 下，故只要求 MA10>MA20>MA30
+    mid_dn = (M10 < M20) & (M20 < M30)
+    if mid_up[n - 5:n + 1].all() and up_al[n - 15:n].any() and M20[n] > M20[n - 3] and L[n] <= M20[n] + 0.25 * atr \
+            and C[n] > M20[n] and C[n] > O[n]:
+        out.append("📈 多頭排列回踩買入")
+    if mid_dn[n - 5:n + 1].all() and dn_al[n - 15:n].any() and M20[n] < M20[n - 3] and H[n] >= M20[n] - 0.25 * atr \
+            and C[n] < M20[n] and C[n] < O[n]:
+        out.append("📉 空頭排列反彈賣出")
+    return out
+
+
 def _granville_signals(data, idx) -> list:
     """葛蘭碧八大法則（20MA；斜率＝MA 與 5 根前比較；乖離用 ATR14 衡量）。
     📈 葛蘭碧買①：MA 之前下彎、現已走平／上揚，收盤向上突破 MA（反轉起漲）
@@ -2479,6 +2541,8 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_psy_signals(data, idx))
     # ── 葛蘭碧八大法則 ──
     sigs.extend(_granville_signals(data, idx))
+    # ── 均線糾結／排列 ──
+    sigs.extend(_ma_cluster_signals(data, idx))
     # ── 道氏理論 ──
     sigs.extend(_dow_signals(data, idx))
     # ── 底部帶量大陽線／頂部帶量大陰線 ──
@@ -2608,6 +2672,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 均線糾結向上突破","📈 均線多頭排列","📈 多頭排列回踩買入",
     "📈 道氏上升延續買入","📈 道氏轉多買入","📈 突破200SMA斜率趨緩","📈 MACD牛背離買入",
     "📈 葛蘭碧買①突破均線","📈 葛蘭碧買②跌破再站回","📈 葛蘭碧買③回檔不破均線","📈 葛蘭碧買④急跌乖離反彈",
     "📈 PSY超賣買入",
