@@ -1224,6 +1224,18 @@ def _signal_winrate_rows(data: "pd.DataFrame", hold_n: int, entry_mode: str, cos
     return rows
 
 
+def _wr_alert_candidates(sr_rows: list, latest_sigs: list, thr: float, min_n: int) -> list:
+    """
+    勝率達標推送：從「最新一根 K 線上的信號」中，挑出歷史勝率 ≥ thr（%）且次數 ≥ min_n 的信號。
+    勝率來自 _signal_winrate_rows（不含最新這根，因為它還沒有結果），故沒有前瞻偏差。
+    回傳勝率由高到低的列表（每項為 sr_rows 裡的 dict）。
+    """
+    want = set(latest_sigs)
+    hit = [r for r in sr_rows
+           if r["信號"] in want and r["次數"] >= min_n and r["勝率(%)"] >= thr - 1e-9]
+    return sorted(hit, key=lambda r: (-r["勝率(%)"], -r["次數"]))
+
+
 def _calc_wr(sub_next_up: "np.ndarray", is_sell: bool) -> float:
     """
     Helper: compute win rate from a boolean array of next-bar direction.
@@ -2620,7 +2632,7 @@ ALL_BT_INTERVALS = ["1m","5m","15m","30m","1h","1d","1wk","1mo"]
 with st.sidebar:
     st.header("⚙️ 參數設定")
     input_tickers     = st.text_input("股票代號（逗號分隔）",
-                                       "QQQ,TSLA,TSLL,SPCX,AAPL,GOOGL,XPEV,NIO,MSFT,NVDA,VST,RKLB,MU,AVGO,NKE,AMZN,ANT,GLD")
+                                       "QQQ,TSLA,TSLL,SPCX,GOOGL,XPEV,NIO,NVDA,VST,RKLB,MU,NKE,ANT,GLD")
     selected_period   = st.selectbox("時間範圍",
                                       ["1d","5d","1mo","3mo","6mo","1y","2y","5y","ytd","max"], index=5)
     selected_interval = st.selectbox("資料間隔",
@@ -2715,6 +2727,16 @@ with st.sidebar:
         help="同一股票、同一週期的同一個信號／條件，在這段秒數內只會推送一次；"
              "時間過後如果信號仍然成立，會再推送。範圍 1–3600 秒。",
     )
+    st.markdown("**🎯 勝率達標推送**")
+    WR_ALERT = {
+        "on": st.checkbox("最新一根出現「歷史勝率達標」的信號時推送 Telegram", value=True, key="wr_alert_on"),
+        "thr": float(st.number_input("勝率門檻（%）", 0.0, 100.0, 100.0, 1.0, key="wr_alert_thr",
+                                     help="例如 100：只推送歷史勝率 100% 的信號；80：推送勝率 ≥80% 的信號。"
+                                          "勝率依下方「勝率準則」計算。")),
+        "min_n": int(st.number_input("最少樣本數（次）", 1, 500, 10, 1, key="wr_alert_min_n",
+                                     help="歷史出現次數少於這個數字的信號不推送。"
+                                          "沒有這個限制，只出現 1～2 次就 100% 的信號會天天觸發。")),
+    }
     with st.expander("⚙️ 勝率準則（進階）", expanded=False):
         st.caption("預設 = 信號收盤進場、持有 1 根、無成本（與舊版相同）。"
                    "勝率表、組合回測、逐筆回測共用這組設定。")
@@ -4065,6 +4087,38 @@ for tab_idx, ticker in enumerate(selected_tickers):
                     else:
                         _tg_mark_sent(_dedup_key_sig, sig)  # 即使關閉也標記為已處理
                         st.toast(f"🔕 {sig} 已匹配，Telegram 已關閉", icon="🔕")
+
+            # ── 勝率達標推送（最新一根的信號，歷史勝率 ≥ 門檻且樣本數足夠）──────────
+            if WR_ALERT["on"] and K_list and sr_rows:
+                for _wr_r in _wr_alert_candidates(sr_rows, K_list, WR_ALERT["thr"], WR_ALERT["min_n"]):
+                    _wsig = _wr_r["信號"]
+                    _wkey = f"wr|{_wsig}"
+                    if _tg_already_sent(_dedup_key_sig, _wkey):
+                        continue
+                    _wdir = "🔴 做空（賣出）" if _wr_r["方向"] == "做空" else "🟢 做多（買入）"
+                    _wmsg = (
+                        f"🎯 高勝率信號\n"
+                        f"股票：{ticker} ({selected_interval})\n"
+                        f"信號：{_wsig}\n"
+                        f"操作方向：{_wdir}\n"
+                        f"歷史勝率：{_wr_r['勝率(%)']:.1f}%（{_wr_r['次數']} 次，基準 {_wr_r['基準(%)']:.1f}%，"
+                        f"超額 {_wr_r['超額(pp)']:+.1f}pp）\n"
+                        f"準則：{WR_CFG['entry']}，持有 {WR_CFG['primary']} 根，成本 {WR_CFG['cost_bp']:g}bp\n"
+                        f"價格：${cur_price:.2f}\n"
+                        f"⚠️ 勝率只來自目前載入的歷史資料，樣本少時可能只是運氣。"
+                    )
+                    _wck = f"wr|{ticker}|{selected_interval}|{_wsig}"
+                    if st.session_state.get(f"tg_enabled_{ticker}", True):
+                        if _tg_cooldown_left(_wck) > 0:
+                            continue
+                        _ok, _err = send_telegram_alert(_wmsg, ticker=ticker, dedup_key=_wck)
+                        if _ok:
+                            _tg_mark_sent(_dedup_key_sig, _wkey)
+                            st.toast(f"🎯 高勝率信號已推送：{_wsig}（{_wr_r['勝率(%)']:.0f}%）", icon="✅")
+                        else:
+                            st.warning(f"⚠️ 高勝率推送失敗（{_wsig}）：{_err}")
+                    else:
+                        _tg_mark_sent(_dedup_key_sig, _wkey)
 
             # ── Condition matching (with dedup) ────────────────────────────
             def _safe_str(v) -> str:
