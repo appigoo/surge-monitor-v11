@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 跌破上升趨勢線","📉 下降趨勢線壓力回落",
     "📉 均線糾結向下跌破","📉 均線空頭排列","📉 空頭排列反彈賣出",
     "📉 道氏下降延續賣出","📉 道氏轉空賣出","📉 跌破200SMA斜率趨緩","📉 MACD熊背離賣出",
     "📉 葛蘭碧賣①跌破均線","📉 葛蘭碧賣②反彈再跌破","📉 葛蘭碧賣③反彈不過均線","📉 葛蘭碧賣④急漲乖離回落",
@@ -1902,6 +1903,80 @@ def _dow_signals(data, idx) -> list:
     return out
 
 
+def _trend_line(arr, C, pivots, idx, atr, up):
+    """
+    由已確認的波段點連出趨勢線。up=True：連「低點」成上升趨勢線；up=False：連「高點」成下降趨勢線。
+    取最近的轉折點為右端，向更早的轉折點找第一條「有效」的線：
+      · 兩端相距 ≥ 8 根；上升線斜率 > 0（下降線 < 0），兩端價差 ≥ 1 ATR（避免把水平整理當成趨勢）
+      · 兩端之間的轉折價、以及右端之後到 idx-1 的收市，都沒有穿越該線超過 0.25 ATR（線仍然有效）
+    回傳 (線在 idx 的價位, 每根斜率)，找不到則 None。只用 idx 及之前數據。
+    """
+    tol = 0.25 * atr
+    if len(pivots) < 2:
+        return None
+    b = pivots[0]                                   # 最近的轉折點（右端）
+    for a in pivots[1:]:                            # 更早的轉折點（左端）
+        if b - a < 8:
+            continue
+        slope = (arr[b] - arr[a]) / (b - a)
+        if (up and arr[b] - arr[a] < atr) or (not up and arr[a] - arr[b] < atr):
+            continue
+        line = lambda j: arr[a] + slope * (j - a)
+        js = np.arange(a, idx)
+        vals = arr[a] + slope * (js - a)
+        if up:
+            ok = (C[a:idx] >= vals - tol).all()
+        else:
+            ok = (C[a:idx] <= vals + tol).all()
+        if ok:
+            return float(line(idx)), float(slope)
+    return None
+
+
+def _trendline_signals(data, idx) -> list:
+    """
+    趨勢線（連結高低點）。只用 idx 及之前數據。
+      📉 跌破上升趨勢線：上升趨勢線仍有效，本根收市跌破線下 0.25 ATR 以上（書 圖84 賣出訊號）
+      📈 突破下降趨勢線：下降趨勢線仍有效，本根收市升破線上 0.25 ATR 以上（書 圖85 買進訊號）
+      📈 上升趨勢線支撐反彈：最低價觸及上升線（距離 ≤0.25 ATR），收市在線上且收陽（「觸線反彈＝趨勢持續」）
+      📉 下降趨勢線壓力回落：鏡像
+    門檻 0.25 ATR 用來過濾書中標示的「假突破」（影線輕微刺穿、收市很快回到線上）。
+    """
+    need = ("Open", "High", "Low", "Close", "ATR14")
+    if idx < 30 or any(c not in data.columns for c in need):
+        return []
+    O, H, L, C = (data[c].to_numpy(dtype=float) for c in ("Open", "High", "Low", "Close"))
+    atr = float(data["ATR14"].iloc[idx])
+    if not (np.isfinite(atr) and atr > 0):
+        return []
+    hi, lo = _dow_pivots(H, L, idx, 120, 4)
+    tol = 0.25 * atr
+    out = []
+    up_l = _trend_line(L, C, lo, idx, atr, True)
+    if up_l:
+        v, sl = up_l
+        lv = lambda k: v - sl * k                       # 線在 idx-k 的價位
+        if C[idx] < v - tol:
+            out.append("📉 跌破上升趨勢線")
+        elif (min(L[idx - 1] - lv(1), L[idx] - lv(0)) <= tol            # 本根或上一根觸線
+              and L[idx] >= v - tol and L[idx - 1] >= lv(1) - tol       # 沒有刺穿
+              and C[idx] > v and C[idx] > O[idx] and C[idx] > C[idx - 1]  # 收在線上、收陽、較前收高
+              and all(L[idx - k] - lv(k) > tol for k in (2, 3, 4))):    # 之前 3 根沒觸線，避免連續重複
+            out.append("📈 上升趨勢線支撐反彈")
+    dn_l = _trend_line(H, C, hi, idx, atr, False)
+    if dn_l:
+        v, sl = dn_l
+        lv = lambda k: v - sl * k
+        if C[idx] > v + tol:
+            out.append("📈 突破下降趨勢線")
+        elif (max(H[idx - 1] - lv(1), H[idx] - lv(0)) >= -tol
+              and H[idx] <= v + tol and H[idx - 1] <= lv(1) + tol
+              and C[idx] < v and C[idx] < O[idx] and C[idx] < C[idx - 1]
+              and all(lv(k) - H[idx - k] > tol for k in (2, 3, 4))):
+            out.append("📉 下降趨勢線壓力回落")
+    return out
+
+
 def _round_cross(H, L, C, j, up):
     """
     整數大關穿越（只用 j 及之前的數據）。
@@ -2557,6 +2632,8 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_ma_cluster_signals(data, idx))
     # ── 道氏理論 ──
     sigs.extend(_dow_signals(data, idx))
+    # ── 趨勢線 ──
+    sigs.extend(_trendline_signals(data, idx))
     # ── 底部帶量大陽線／頂部帶量大陰線 ──
     _bc = _big_candle_volume_signal(data, idx)
     if _bc:
@@ -2632,7 +2709,7 @@ ALL_BT_INTERVALS = ["1m","5m","15m","30m","1h","1d","1wk","1mo"]
 with st.sidebar:
     st.header("⚙️ 參數設定")
     input_tickers     = st.text_input("股票代號（逗號分隔）",
-                                       "QQQ,TSLA,TSLL,SPCX,GOOGL,XPEV,NIO,NVDA,VST,RKLB,MU,NKE,ANT,GLD")
+                                       "CVX, AAPL, META, TSM, AMD, WFC, C, XOM, COP")
     selected_period   = st.selectbox("時間範圍",
                                       ["1d","5d","1mo","3mo","6mo","1y","2y","5y","ytd","max"], index=5)
     selected_interval = st.selectbox("資料間隔",
@@ -2684,6 +2761,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 突破下降趨勢線","📈 上升趨勢線支撐反彈",
     "📈 均線糾結向上突破","📈 均線多頭排列","📈 多頭排列回踩買入",
     "📈 道氏上升延續買入","📈 道氏轉多買入","📈 突破200SMA斜率趨緩","📈 MACD牛背離買入",
     "📈 葛蘭碧買①突破均線","📈 葛蘭碧買②跌破再站回","📈 葛蘭碧買③回檔不破均線","📈 葛蘭碧買④急跌乖離反彈",
