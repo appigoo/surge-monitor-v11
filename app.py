@@ -160,6 +160,7 @@ except Exception:
 
 # ── Sell-signal set (used in success-rate & backtest direction logic) ─────────
 SELL_SIGNALS = {
+    "📉 急漲後上影線反轉","📉 長實體上影陰線",
     "📉 跌破上升趨勢線","📉 下降趨勢線壓力回落",
     "📉 均線糾結向下跌破","📉 均線空頭排列","📉 空頭排列反彈賣出",
     "📉 道氏下降延續賣出","📉 道氏轉空賣出","📉 跌破200SMA斜率趨緩","📉 MACD熊背離賣出",
@@ -1977,6 +1978,46 @@ def _trendline_signals(data, idx) -> list:
     return out
 
 
+def _shadow_reversal_signals(data, idx) -> list:
+    """
+    長影線反轉（書：下影陽線／下影陰線 = 急跌後的反彈訊號；實體長且帶長下影線 = 上升趨勢初期）。
+    只用 idx 及之前數據；K 線尺寸以 ATR14 衡量。
+      📈 急跌後下影線反轉：前 5 根累計下跌 ≥2 ATR，本根創 5 根新低，下影線 ≥ 全幅 50%（陽陰皆可，
+                           因下影線 ≥50% 時收開價都在上半部），實體 ≤ 全幅 40%，全幅 ≥ 1 ATR
+      📈 長實體下影陽線：收陽，實體 ≥ 1 ATR 且 ≥ 全幅 40%，下影線 ≥ 全幅 25%，
+                         並刺破前 5 根最低點（假跌破：賣空者停損推升股價），且之前 10 根均價在本根開盤之上（非已經大漲）
+      📉 急漲後上影線反轉、📉 長實體上影陰線：鏡像（書只寫下影線買進，鏡像是我的對稱延伸）
+    """
+    need = ("Open", "High", "Low", "Close", "ATR14")
+    if idx < 15 or any(c not in data.columns for c in need):
+        return []
+    O, H, L, C = (data[c].to_numpy(dtype=float)[idx - 12: idx + 1] for c in ("Open", "High", "Low", "Close"))
+    atr = float(data["ATR14"].iloc[idx])
+    n = len(C) - 1
+    rng = H[n] - L[n]
+    if not (np.isfinite(atr) and atr > 0 and rng > 0 and np.isfinite([O[n], C[n]]).all()):
+        return []
+    body = abs(C[n] - O[n])
+    lower = min(O[n], C[n]) - L[n]
+    upper = H[n] - max(O[n], C[n])
+    out = []
+    # ── 看漲 ──
+    if (C[n - 1] - C[n - 6] <= -2 * atr and L[n] <= L[n - 5:n].min()
+            and lower >= 0.5 * rng and body <= 0.4 * rng and rng >= atr):
+        out.append("📈 急跌後下影線反轉")
+    if (C[n] > O[n] and body >= atr and body >= 0.4 * rng and lower >= 0.25 * rng
+            and L[n] < L[n - 5:n].min() and C[n - 10:n].mean() > O[n]):
+        out.append("📈 長實體下影陽線")
+    # ── 看跌（鏡像）──
+    if (C[n - 1] - C[n - 6] >= 2 * atr and H[n] >= H[n - 5:n].max()
+            and upper >= 0.5 * rng and body <= 0.4 * rng and rng >= atr):
+        out.append("📉 急漲後上影線反轉")
+    if (C[n] < O[n] and body >= atr and body >= 0.4 * rng and upper >= 0.25 * rng
+            and H[n] > H[n - 5:n].max() and C[n - 10:n].mean() < O[n]):
+        out.append("📉 長實體上影陰線")
+    return out
+
+
 def _round_cross(H, L, C, j, up):
     """
     整數大關穿越（只用 j 及之前的數據）。
@@ -2634,6 +2675,8 @@ def _mark_one(row, idx, data, p):
     sigs.extend(_dow_signals(data, idx))
     # ── 趨勢線 ──
     sigs.extend(_trendline_signals(data, idx))
+    # ── 長影線反轉 ──
+    sigs.extend(_shadow_reversal_signals(data, idx))
     # ── 底部帶量大陽線／頂部帶量大陰線 ──
     _bc = _big_candle_volume_signal(data, idx)
     if _bc:
@@ -2761,6 +2804,7 @@ selected_tickers = [t.strip().upper() for t in (input_tickers or "").split(",") 
 
 # ── Telegram signal selection ─────────────────────────────────────────────────
 ALL_SIGNAL_TYPES = sorted([
+    "📈 急跌後下影線反轉","📈 長實體下影陽線",
     "📈 突破下降趨勢線","📈 上升趨勢線支撐反彈",
     "📈 均線糾結向上突破","📈 均線多頭排列","📈 多頭排列回踩買入",
     "📈 道氏上升延續買入","📈 道氏轉多買入","📈 突破200SMA斜率趨緩","📈 MACD牛背離買入",
