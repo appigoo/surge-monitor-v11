@@ -2697,6 +2697,307 @@ def _mark_one(row, idx, data, p):
 #  COMPREHENSIVE INTERPRETATION
 # ═════════════════════════════════════════════════════════════════════════════
 
+# ═════════════════════════════════════════════════════════════════════════════
+#  📌 每檔股票總覽 Dashboard：把價格、綜合判斷、最新信號（含歷史勝率與可信度）、
+#     關鍵價位、歷史上表現最好的信號集中在一個畫面。純資料模型（_dashboard_model）與
+#     畫面（_dashboard_html / _render_dashboard）分開，模型可單獨測試。
+# ═════════════════════════════════════════════════════════════════════════════
+_DB_BULL, _DB_BEAR, _DB_NEUT = "#26a69a", "#ef5350", "#9aa0a6"
+
+
+def _dbf(x):
+    try:
+        v = float(x)
+        return v if np.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _wr_reliability(n: int, excess: float) -> tuple:
+    """回傳 (標籤, 顏色)。噪音帶 ≈ ±98/√n 個百分點（勝率 50% 附近的 95% 範圍）。"""
+    if n < 30:
+        return "⚠ 樣本少", _DB_NEUT
+    band = 98.0 / np.sqrt(n)
+    if excess >= band:
+        return "✔ 超越隨機", _DB_BULL
+    if excess <= -band:
+        return "✖ 劣於隨機", _DB_BEAR
+    return "≈ 與隨機無異", _DB_NEUT
+
+
+def _dashboard_model(data: "pd.DataFrame", dense_areas, sr_rows: list, vix_hi: float, vix_lo: float) -> dict:
+    last = data.iloc[-1]
+    prev = data.iloc[-2] if len(data) > 1 else last
+    price = _dbf(last["Close"])
+    atr = _dbf(last.get("ATR14"))
+    sr_map = {r["信號"]: r for r in (sr_rows or [])}
+
+    # ── 最新一根的信號 ──
+    marks = [m.strip() for m in str(last.get("異動標記", "")).split(", ") if m.strip() and "🔥" not in m]
+    sigs = []
+    for m in marks:
+        is_sell = m in SELL_SIGNALS
+        r = sr_map.get(m)
+        item = {"name": m, "side": "bear" if is_sell else "bull", "n": None, "wr": None, "excess": None,
+                "tag": "無歷史樣本", "tag_color": _DB_NEUT}
+        if r:
+            item.update(n=int(r["次數"]), wr=float(r["勝率(%)"]), excess=float(r["超額(pp)"]))
+            item["tag"], item["tag_color"] = _wr_reliability(item["n"], item["excess"])
+        sigs.append(item)
+    sigs.sort(key=lambda x: (0 if x["side"] == "bull" else 1, -(x["n"] or 0)))
+    n_bull = sum(1 for s in sigs if s["side"] == "bull")
+    n_bear = sum(1 for s in sigs if s["side"] == "bear")
+
+    # ── 六個面向（各 -1／0／+1）──
+    factors = []
+
+    def add(name, score, text):
+        factors.append({"name": name, "score": int(score), "text": text})
+
+    e21, e50, s200 = _dbf(last.get("EMA21")), _dbf(last.get("EMA50")), _dbf(last.get("SMA200"))
+    parts, desc = [], []
+    if price is not None and e21 is not None:
+        parts.append(1 if price > e21 else -1); desc.append("價格在 EMA21 之" + ("上" if price > e21 else "下"))
+    if e21 is not None and e50 is not None:
+        parts.append(1 if e21 > e50 else -1); desc.append("EMA21" + (">" if e21 > e50 else "<") + "EMA50")
+    if price is not None and s200 is not None:
+        parts.append(1 if price > s200 else -1); desc.append("在 SMA200 之" + ("上" if price > s200 else "下"))
+    if parts:
+        m = float(np.mean(parts))
+        add("趨勢", 1 if m >= 0.34 else -1 if m <= -0.34 else 0, "，".join(desc))
+    else:
+        add("趨勢", 0, "資料不足")
+
+    rsi, hist = _dbf(last.get("RSI")), _dbf(last.get("Histogram"))
+    if rsi is not None and hist is not None:
+        sc = 1 if (rsi >= 55 and hist > 0) else -1 if (rsi <= 45 and hist < 0) else 0
+        note = "，超買區" if rsi >= 70 else "，超賣區" if rsi <= 30 else ""
+        add("動能", sc, f"RSI {rsi:.0f}，MACD 柱 {'>' if hist > 0 else '<'} 0{note}")
+    else:
+        add("動能", 0, "資料不足")
+
+    vt = str(last.get("成交量標記", ""))
+    up_bar = price is not None and _dbf(prev["Close"]) is not None and price > _dbf(prev["Close"])
+    if vt == "放量":
+        add("量能", 1 if up_bar else -1, "放量" + ("上漲" if up_bar else "下跌"))
+    else:
+        add("量能", 0, vt if vt and vt != "nan" else "量能普通")
+
+    vw = _dbf(last.get("VWAP"))
+    if price is not None and vw is not None:
+        add("VWAP", 1 if price > vw else -1, f"價格在 VWAP（{vw:.2f}）之" + ("上" if price > vw else "下"))
+    else:
+        add("VWAP", 0, "無 VWAP")
+
+    add("信號面", 1 if n_bull > n_bear else -1 if n_bear > n_bull else 0,
+        f"最新一根：看漲 {n_bull} ／ 看跌 {n_bear}")
+
+    vix = _dbf(last.get("VIX"))
+    if vix is not None:
+        add("市場環境", -1 if vix > vix_hi else 1 if vix < vix_lo else 0,
+            f"VIX {vix:.1f}（" + ("恐慌" if vix > vix_hi else "平靜" if vix < vix_lo else "中性") + "）")
+    else:
+        add("市場環境", 0, "VIX 無資料")
+
+    total = sum(f["score"] for f in factors)
+    if total >= 3:   verdict, vcolor = "強勢偏多", _DB_BULL
+    elif total >= 1: verdict, vcolor = "偏多", _DB_BULL
+    elif total == 0: verdict, vcolor = "中性觀望", _DB_NEUT
+    elif total >= -2: verdict, vcolor = "偏空", _DB_BEAR
+    else:            verdict, vcolor = "強勢偏空", _DB_BEAR
+
+    # ── 關鍵價位 ──
+    cands = []
+    for a in (dense_areas or []):
+        cands.append(("成交密集區", float(a["price_center"])))
+    tail = data.tail(20)
+    cands += [("近 20 根高點", float(tail["High"].max())), ("近 20 根低點", float(tail["Low"].min()))]
+    for lbl, v in (("EMA21", e21), ("EMA50", e50), ("VWAP", vw), ("SMA200", s200)):
+        if v is not None:
+            cands.append((lbl, float(v)))
+
+    def near(side):
+        if price is None:
+            return []
+        pool = sorted([c for c in cands if (c[1] < price if side == "sup" else c[1] > price)],
+                      key=lambda c: abs(c[1] - price))
+        out, seen = [], []
+        for lbl, v in pool:
+            if any(abs(v - s) / price < 0.002 for s in seen):      # 0.2% 內視為同一價位
+                continue
+            seen.append(v)
+            out.append({"label": lbl, "price": v, "pct": (v - price) / price * 100,
+                        "atr": ((v - price) / atr) if atr else None})
+            if len(out) == 2:
+                break
+        return out
+
+    # ── 歷史表現最好的信號（樣本 ≥30）──
+    best = []
+    for r in sorted([r for r in (sr_rows or []) if r["次數"] >= 30], key=lambda r: -r["超額(pp)"])[:3]:
+        tag, col = _wr_reliability(int(r["次數"]), float(r["超額(pp)"]))
+        best.append({"name": r["信號"], "side": "bear" if r["方向"] == "做空" else "bull",
+                     "wr": float(r["勝率(%)"]), "n": int(r["次數"]), "excess": float(r["超額(pp)"]),
+                     "tag": tag, "tag_color": col})
+    n_real = sum(1 for b in best if b["tag"].startswith("✔"))
+
+    return {
+        "price": price, "atr": atr, "atr_pct": (atr / price * 100) if (atr and price) else None,
+        "time": str(last.get("Datetime", ""))[:16], "bars": len(data),
+        "factors": factors, "total": total, "verdict": verdict, "vcolor": vcolor,
+        "signals": sigs, "n_bull": n_bull, "n_bear": n_bear,
+        "supports": near("sup"), "resists": near("res"),
+        "best": best, "n_real": n_real,
+    }
+
+
+def _dashboard_html(m: dict, ticker: str, interval: str, px_chg: float, px_pct: float) -> str:
+    import html as _h
+    e = _h.escape
+    pcol = _DB_BULL if px_chg >= 0 else _DB_BEAR
+    arrow = "▲" if px_chg >= 0 else "▼"
+    pos = max(0.0, min(100.0, (m["total"] + 6) / 12 * 100))
+
+    css = (
+        "<style>"
+        ".dbd{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;margin:4px 0 14px 0;font-size:14px;line-height:1.45}"
+        ".dbd .c{background:rgba(128,128,128,.09);border:1px solid rgba(128,128,128,.26);border-radius:16px;padding:16px 18px;min-width:0}"
+        ".dbd .h{font-size:12px;letter-spacing:.06em;opacity:.65;margin-bottom:8px;font-weight:600}"
+        ".dbd .big{font-size:34px;font-weight:800;line-height:1.1}"
+        ".dbd .mid{font-size:22px;font-weight:800}"
+        ".dbd .sub{opacity:.7;font-size:12.5px}"
+        ".dbd .pill{display:inline-block;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:700;color:#fff;margin-right:6px}"
+        ".dbd .track{position:relative;height:10px;border-radius:6px;margin:14px 0 6px 0;"
+        "background:linear-gradient(90deg,#ef5350 0%,#9aa0a655 50%,#26a69a 100%)}"
+        ".dbd .mk{position:absolute;top:-5px;width:6px;height:20px;border-radius:3px;background:currentColor;"
+        "box-shadow:0 0 0 2px rgba(128,128,128,.35)}"
+        ".dbd .row{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px dashed rgba(128,128,128,.22)}"
+        ".dbd .row:last-child{border-bottom:none}"
+        ".dbd .dot{width:10px;height:10px;border-radius:50%;flex:none}"
+        ".dbd .nm{width:62px;font-weight:700;flex:none}"
+        ".dbd .tx{opacity:.85;min-width:0}"
+        ".dbd .chip{display:flex;justify-content:space-between;align-items:center;gap:10px;border-radius:12px;"
+        "padding:8px 12px;margin:0 0 8px 0;border:1px solid}"
+        ".dbd .chip b{font-size:14px}"
+        ".dbd .chip .r{text-align:right;font-size:12px;white-space:nowrap}"
+        ".dbd .lv{display:flex;justify-content:space-between;padding:6px 10px;border-radius:10px;margin-bottom:6px}"
+        ".dbd .now{display:flex;justify-content:space-between;padding:8px 10px;border-radius:10px;margin:8px 0;"
+        "background:rgba(128,128,128,.18);font-weight:800}"
+        "@media (max-width:900px){.dbd>div{grid-column:span 12!important}}"
+        "</style>"
+    )
+
+    # ── ① 價格 ──
+    atr_txt = (f"ATR {m['atr']:.2f}（{m['atr_pct']:.2f}%）" if m["atr"] and m["atr_pct"] else "ATR N/A")
+    c_price = (f"<div class='c' style='grid-column:span 3'><div class='h'>{e(ticker)} · {e(interval)}</div>"
+               f"<div class='big'>${m['price']:.2f}</div>"
+               f"<div class='mid' style='color:{pcol}'>{arrow} {px_chg:+.2f} ({px_pct:+.2f}%)</div>"
+               f"<div class='sub' style='margin-top:8px'>{atr_txt}</div>"
+               f"<div class='sub'>最新K線 {e(m['time'])} · 共 {m['bars']} 根</div></div>")
+
+    # ── ② 綜合判斷 ──
+    c_verdict = (f"<div class='c' style='grid-column:span 4'><div class='h'>綜合判斷（6 面向加總）</div>"
+                 f"<div class='big' style='color:{m['vcolor']}'>{e(m['verdict'])}</div>"
+                 f"<div class='sub'>分數 {m['total']:+d} / ±6　·　看漲信號 {m['n_bull']} ／ 看跌信號 {m['n_bear']}</div>"
+                 f"<div class='track' style='color:{m['vcolor']}'><div class='mk' style='left:calc({pos:.1f}% - 3px)'></div></div>"
+                 f"<div class='sub' style='display:flex;justify-content:space-between'><span>強空</span><span>中性</span><span>強多</span></div></div>")
+
+    # ── ③ 六面向 ──
+    rows = ""
+    for f in m["factors"]:
+        col = _DB_BULL if f["score"] > 0 else _DB_BEAR if f["score"] < 0 else _DB_NEUT
+        rows += (f"<div class='row'><span class='dot' style='background:{col}'></span>"
+                 f"<span class='nm'>{e(f['name'])}</span><span class='tx'>{e(f['text'])}</span></div>")
+    c_fac = f"<div class='c' style='grid-column:span 5'><div class='h'>六個面向</div>{rows}</div>"
+
+    # ── ④ 最新一根信號 ──
+    chips = ""
+    for s in m["signals"]:
+        col = _DB_BULL if s["side"] == "bull" else _DB_BEAR
+        if s["wr"] is not None:
+            right = (f"勝率 <b>{s['wr']:.0f}%</b> · {s['n']} 次 · 超額 {s['excess']:+.0f}pp<br>"
+                     f"<span style='color:{s['tag_color']};font-weight:700'>{e(s['tag'])}</span>")
+        else:
+            right = f"<span style='opacity:.7'>{e(s['tag'])}</span>"
+        chips += (f"<div class='chip' style='border-color:{col}88;background:{col}14'>"
+                  f"<b>{e(s['name'])}</b><span class='r'>{right}</span></div>")
+    if not chips:
+        chips = "<div class='sub'>最新一根 K 線沒有觸發任何信號。</div>"
+    c_sig = (f"<div class='c' style='grid-column:span 5'><div class='h'>最新一根 K 線的信號（附歷史勝率與可信度）</div>{chips}"
+             f"<div class='sub'>可信度：樣本 &lt;30 次只是參考；勝率要高過隨機的噪音帶（約 ±98/√次數 個百分點）才算「超越隨機」。</div></div>")
+
+    # ── ⑤ 關鍵價位 ──
+    def lv_rows(items, color):
+        if not items:
+            return "<div class='sub' style='padding:4px 10px'>（附近沒有）</div>"
+        out = ""
+        for it in items:
+            atr_s = f" · {abs(it['atr']):.1f} ATR" if it["atr"] is not None else ""
+            out += (f"<div class='lv' style='background:{color}18'><span>{e(it['label'])}</span>"
+                    f"<span><b>{it['price']:.2f}</b> <span class='sub'>{it['pct']:+.2f}%{atr_s}</span></span></div>")
+        return out
+    res_html = lv_rows(list(reversed(m["resists"])), _DB_BEAR)
+    sup_html = lv_rows(m["supports"], _DB_BULL)
+    c_lv = (f"<div class='c' style='grid-column:span 3'><div class='h'>關鍵價位（上方壓力／下方支撐）</div>"
+            f"{res_html}<div class='now'><span>現價</span><span>{m['price']:.2f}</span></div>{sup_html}</div>")
+
+    # ── ⑥ 歷史表現最佳 ──
+    if m["best"]:
+        brows = ""
+        for b in m["best"]:
+            col = _DB_BULL if b["side"] == "bull" else _DB_BEAR
+            brows += (f"<div class='row'><span class='dot' style='background:{col}'></span>"
+                      f"<span class='tx' style='flex:1'><b>{e(b['name'])}</b></span>"
+                      f"<span class='sub'>{b['wr']:.0f}% · {b['n']} 次 · {b['excess']:+.0f}pp "
+                      f"<span style='color:{b['tag_color']};font-weight:700'>{e(b['tag'])}</span></span></div>")
+        verdict_best = (f"其中 {m['n_real']} 個超越隨機噪音帶，其餘與隨機無異。" if m["n_real"] else
+                        "這 3 個的超額都還在噪音範圍內：目前沒有任何信號（樣本 ≥30）能穩定超越隨機。")
+        verdict_best += "（從全部信號中挑最高的，本身就會偏高；要再用不同期間驗證。）"
+        c_best = (f"<div class='c' style='grid-column:span 4'><div class='h'>歷史超額最高（樣本 ≥30）</div>{brows}"
+                  f"<div class='sub' style='margin-top:8px'>{verdict_best}</div></div>")
+    else:
+        c_best = ("<div class='c' style='grid-column:span 4'><div class='h'>歷史超額最高（樣本 ≥30）</div>"
+                  "<div class='sub'>目前沒有樣本 ≥30 次的信號。把時間範圍拉長可以累積更多樣本。</div></div>")
+
+    foot = ("<div style='grid-column:span 12' class='sub'>綜合判斷是 6 個面向各記 -1／0／+1 後加總的簡單規則，"
+            "不是預測；勝率為目前載入資料的歷史統計。以上僅供參考，不構成投資建議。</div>")
+    return f"<div class='dbd'>{css}{c_price}{c_verdict}{c_fac}{c_sig}{c_lv}{c_best}{foot}</div>"
+
+
+def _dashboard_spark(data: "pd.DataFrame", m: dict, n: int = 60):
+    """小型走勢圖：收盤線 + EMA21，並標出最近的支撐／壓力。"""
+    d = data.tail(n)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=d["Datetime"], y=d["Close"], mode="lines", name="收盤",
+                             line=dict(width=2.2, color="#4c9be8"),
+                             fill="tozeroy", fillcolor="rgba(76,155,232,0.07)"))
+    if "EMA21" in d.columns:
+        fig.add_trace(go.Scatter(x=d["Datetime"], y=d["EMA21"], mode="lines", name="EMA21",
+                                 line=dict(width=1.2, dash="dot", color="#f0b429")))
+    for it in m["resists"][:1]:
+        fig.add_hline(y=it["price"], line=dict(color=_DB_BEAR, width=1, dash="dash"),
+                      annotation_text=f"壓力 {it['price']:.2f}", annotation_position="top left")
+    for it in m["supports"][:1]:
+        fig.add_hline(y=it["price"], line=dict(color=_DB_BULL, width=1, dash="dash"),
+                      annotation_text=f"支撐 {it['price']:.2f}", annotation_position="bottom left")
+    lo, hi = float(d["Low"].min()), float(d["High"].max())
+    pad = (hi - lo) * 0.12 or 1.0
+    fig.update_yaxes(range=[lo - pad, hi + pad], showgrid=False, side="right")
+    fig.update_xaxes(showgrid=False, rangeslider_visible=False)
+    fig.update_layout(height=190, margin=dict(l=6, r=6, t=6, b=6), showlegend=False,
+                      template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    return fig
+
+
+def _render_dashboard(ticker, data, dense_areas, sr_rows, px_chg, px_pct, interval, vix_hi, vix_lo):
+    m = _dashboard_model(data, dense_areas, sr_rows, vix_hi, vix_lo)
+    if m["price"] is None:
+        return
+    st.markdown(_dashboard_html(m, ticker, interval, px_chg, px_pct), unsafe_allow_html=True)
+    st.plotly_chart(_dashboard_spark(data, m), use_container_width=True, key=f"dash_spark_{ticker}",
+                    config={"displayModeBar": False})
+
+
 def comprehensive_interp(df: pd.DataFrame, dense_areas, VIX_HIGH, VIX_LOW) -> str:
     last5  = df.tail(5)
     bull   = last5["K線形態"].isin(["錘子線","大陽線","看漲吞噬","刺透形態","早晨之星"]).sum()
@@ -3963,6 +4264,14 @@ for tab_idx, ticker in enumerate(selected_tickers):
             if near_dense:
                 st.info(f"⚠️ {ticker} 靠近成交密集區：{near_dense_info}")
 
+            # ── 📌 總覽 Dashboard（最快抓到重點）──────────────────────────────
+            sr_rows = _signal_winrate_rows(data, WR_CFG["primary"], WR_CFG["entry"], WR_CFG["cost_bp"])
+            try:
+                _render_dashboard(ticker, data, dense_areas, sr_rows, px_chg, px_pct,
+                                  selected_interval, VIX_HIGH_TH, VIX_LOW_TH)
+            except Exception as _dash_err:
+                st.caption(f"（總覽 Dashboard 無法顯示：{_dash_err}）")
+
             # ── Comprehensive interpretation ───────────────────────────────────
             st.subheader("📝 綜合解讀")
             st.write(comprehensive_interp(data, dense_areas, VIX_HIGH_TH, VIX_LOW_TH))
@@ -4058,7 +4367,7 @@ for tab_idx, ticker in enumerate(selected_tickers):
 
             # ── Signal success rate ────────────────────────────────────────────
             st.subheader(f"📊 {ticker} 各信號勝率")
-            sr_rows = _signal_winrate_rows(data, WR_CFG["primary"], WR_CFG["entry"], WR_CFG["cost_bp"])
+            # sr_rows 已在上方 Dashboard 處以同一準則算好
             if sr_rows:
                 sr_df = pd.DataFrame(sr_rows).sort_values("勝率(%)", ascending=False)
                 st.caption(f"準則：{WR_CFG['entry']}，持有 {WR_CFG['primary']} 根，單邊成本 {WR_CFG['cost_bp']:g} bp。"
