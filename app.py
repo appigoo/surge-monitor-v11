@@ -2882,7 +2882,50 @@ def _wr_reliability(n: int, excess: float) -> tuple:
     return "≈ 與隨機無異", _DB_NEUT
 
 
-def _dashboard_model(data: "pd.DataFrame", dense_areas, sr_rows: list, vix_hi: float, vix_lo: float) -> dict:
+def _cond_closeness(tg_df, latest: list, cur_vol: str, cur_kline: str, top: int = 5) -> list:
+    """
+    把「最新一根 K 線的信號／成交量標記／K 線形態」與 Telegram 觸發條件表逐條比對（規則與實際推送相同：
+    條件裡的每個信號都要出現，且成交量標記、K 線形態若有指定也要相同）。
+    每條回傳：符合幾項／共幾項、缺哪些、是否完全符合。排序：完全符合 → 符合比例高 → 缺項少 → 回測勝率高。
+    """
+    if tg_df is None or len(tg_df) == 0:
+        return []
+
+    def ss(v):
+        t = "" if v is None else str(v).strip()
+        return "" if t.lower() in ("none", "nan", "nat") else t
+
+    have = set(latest)
+    out = []
+    for ci, row in tg_df.iterrows():
+        req = [x.strip() for x in ss(row.get("異動標記", "")).split(",") if x.strip()]
+        if not req:
+            continue
+        c_vol, c_kl = ss(row.get("成交量標記", "")), ss(row.get("K線形態", ""))
+        items = [{"kind": "sig", "text": r, "ok": r in have} for r in req]
+        if c_vol not in ("", "—", "全部"):
+            items.append({"kind": "vol", "text": f"成交量：{c_vol}", "ok": c_vol == cur_vol,
+                          "now": cur_vol or "無"})
+        if c_kl not in ("", "—", "全部"):
+            items.append({"kind": "kline", "text": f"K線：{c_kl}", "ok": c_kl == cur_kline,
+                          "now": cur_kline or "無"})
+        met = sum(1 for i in items if i["ok"])
+        wr_raw = ss(row.get("回測勝率", ""))
+        try:
+            wr_num = float(wr_raw.replace("%", "")) if wr_raw else -1.0
+        except ValueError:
+            wr_num = -1.0
+        rank = ss(row.get("排名", "")) or f"#{int(ci) + 1 if str(ci).isdigit() else ci}"
+        d = ss(row.get("方向", ""))
+        out.append({"rank": rank, "dir": d if d in ("做多", "做空") else "", "wr": wr_raw or "N/A",
+                    "items": items, "met": met, "total": len(items),
+                    "matched": met == len(items), "_wr": wr_num})
+    out.sort(key=lambda c: (not c["matched"], -(c["met"] / c["total"]), c["total"] - c["met"], -c["_wr"]))
+    return out[:top]
+
+
+def _dashboard_model(data: "pd.DataFrame", dense_areas, sr_rows: list, vix_hi: float, vix_lo: float,
+                     tg_conds=None, match_mode: str = "first") -> dict:
     last = data.iloc[-1]
     prev = data.iloc[-2] if len(data) > 1 else last
     price = _dbf(last["Close"])
@@ -2901,6 +2944,18 @@ def _dashboard_model(data: "pd.DataFrame", dense_areas, sr_rows: list, vix_hi: f
             item.update(n=int(r["次數"]), wr=float(r["勝率(%)"]), excess=float(r["超額(pp)"]))
             item["tag"], item["tag_color"] = _wr_reliability(item["n"], item["excess"])
         sigs.append(item)
+    cur_vol = "" if str(last.get("成交量標記", "")) in ("nan", "None") else str(last.get("成交量標記", ""))
+    cur_kl = "" if str(last.get("K線形態", "")) in ("nan", "None") else str(last.get("K線形態", ""))
+    conds = _cond_closeness(tg_conds, marks, cur_vol, cur_kl)
+    for it in sigs:                                   # 這個信號出現在哪幾條條件裡
+        it["conds"] = []
+    if tg_conds is not None and len(tg_conds):
+        for ci, row in tg_conds.iterrows():
+            req = [x.strip() for x in str(row.get("異動標記", "") or "").split(",") if x.strip()]
+            rk = str(row.get("排名", "") or "").strip() or f"#{int(ci) + 1 if str(ci).isdigit() else ci}"
+            for it in sigs:
+                if it["name"] in req:
+                    it["conds"].append(rk)
     sigs.sort(key=lambda x: ({"bull": 0, "bear": 1, "neut": 2}[x["side"]], -(x["n"] or 0)))
     n_bull = sum(1 for s in sigs if s["side"] == "bull")
     n_bear = sum(1 for s in sigs if s["side"] == "bear")
@@ -3005,6 +3060,7 @@ def _dashboard_model(data: "pd.DataFrame", dense_areas, sr_rows: list, vix_hi: f
         "signals": sigs, "n_bull": n_bull, "n_bear": n_bear,
         "supports": near("sup"), "resists": near("res"),
         "best": best, "n_real": n_real,
+        "conds": conds, "match_mode": match_mode, "cond_total": 0 if tg_conds is None else len(tg_conds),
     }
 
 
@@ -3037,6 +3093,14 @@ def _dashboard_html(m: dict, ticker: str, interval: str, px_chg: float, px_pct: 
         "padding:8px 12px;margin:0 0 8px 0;border:1px solid;align-items:flex-start}"
         ".dbd .chip b{font-size:14px}"
         ".dbd .why{font-size:12px;opacity:.78;margin-top:2px;white-space:normal}"
+        ".dbd .bdg{display:inline-block;font-size:11px;border-radius:6px;padding:0 6px;margin-left:6px;"
+        "background:rgba(255,193,7,.18);border:1px solid rgba(255,193,7,.55)}"
+        ".dbd .cd{display:grid;grid-template-columns:150px 1fr 120px;gap:12px;align-items:center;"
+        "padding:10px 12px;border-radius:12px;margin-bottom:8px;border:1px solid rgba(128,128,128,.28)}"
+        ".dbd .rq{display:inline-block;border-radius:8px;padding:2px 9px;margin:2px 4px 2px 0;font-size:12.5px;border:1px solid}"
+        ".dbd .pg{height:7px;border-radius:4px;background:rgba(128,128,128,.25);overflow:hidden;margin-top:5px}"
+        ".dbd .pg>i{display:block;height:100%;border-radius:4px}"
+        "@media (max-width:900px){.dbd .cd{grid-template-columns:1fr}}"
         ".dbd .chip .r{text-align:right;font-size:12px;white-space:nowrap}"
         ".dbd .lv{display:flex;justify-content:space-between;padding:6px 10px;border-radius:10px;margin-bottom:6px}"
         ".dbd .now{display:flex;justify-content:space-between;padding:8px 10px;border-radius:10px;margin:8px 0;"
@@ -3077,8 +3141,10 @@ def _dashboard_html(m: dict, ticker: str, interval: str, px_chg: float, px_pct: 
                      f"<span style='color:{s['tag_color']};font-weight:700'>{e(s['tag'])}</span>")
         else:
             right = f"<span style='opacity:.7'>{e(s['tag'])}</span>"
+        cbadge = (f"<span class='bdg' title='此信號出現在這些 Telegram 觸發條件中'>🔔 條件 {e('、'.join(s['conds'][:4]))}"
+                  f"{'…' if len(s['conds']) > 4 else ''}</span>") if s.get("conds") else ""
         chips += (f"<div class='chip' style='border-color:{col}88;background:{col}14'>"
-                  f"<span style='min-width:0'><b>{e(s['name'])}</b>"
+                  f"<span style='min-width:0'><b>{e(s['name'])}</b>{cbadge}"
                   f"<div class='why'>{e(s['why'])}</div></span><span class='r'>{right}</span></div>")
     if not chips:
         chips = "<div class='sub'>最新一根 K 線沒有觸發任何信號。</div>"
@@ -3118,9 +3184,42 @@ def _dashboard_html(m: dict, ticker: str, interval: str, px_chg: float, px_pct: 
         c_best = ("<div class='c' style='grid-column:span 4'><div class='h'>歷史超額最高（樣本 ≥30）</div>"
                   "<div class='sub'>目前沒有樣本 ≥30 次的信號。把時間範圍拉長可以累積更多樣本。</div></div>")
 
+    # ── ⑦ Telegram 觸發條件比對 ──
+    mode_txt = ("全部比對：每個符合的條件都會各自推送" if m.get("match_mode") == "all"
+                else "第一個匹配：只推送排名最前、完全符合的那一條")
+    if m["conds"]:
+        crow = ""
+        for c in m["conds"]:
+            good = c["matched"]
+            col = _DB_BULL if good else "#f0b429" if c["met"] / c["total"] >= 0.5 else _DB_NEUT
+            dcol = _DB_BULL if c["dir"] == "做多" else _DB_BEAR if c["dir"] == "做空" else _DB_NEUT
+            rq = ""
+            for it in c["items"]:
+                if it["ok"]:
+                    rq += f"<span class='rq' style='border-color:{_DB_BULL};background:{_DB_BULL}22'>✔ {e(it['text'])}</span>"
+                else:
+                    extra = f"（目前：{e(str(it['now']))}）" if "now" in it else "（最新一根沒有）"
+                    rq += f"<span class='rq' style='border-color:{_DB_BEAR}88;background:{_DB_BEAR}14'>✘ {e(it['text'])}{extra}</span>"
+            status = ("✅ 完全符合" if good else f"還差 {c['total'] - c['met']} 項")
+            crow += (f"<div class='cd' style='border-color:{col}99;background:{col}10'>"
+                     f"<div><b>排名 {e(c['rank'])}</b> <span class='pill' style='background:{dcol}'>{e(c['dir'] or '未設定')}</span>"
+                     f"<div class='sub'>回測勝率 {e(str(c['wr']))}</div></div>"
+                     f"<div>{rq}</div>"
+                     f"<div><b style='color:{col}'>{status}</b><div class='sub'>{c['met']}/{c['total']} 項符合</div>"
+                     f"<div class='pg'><i style='width:{c['met'] / c['total'] * 100:.0f}%;background:{col}'></i></div></div></div>")
+        n_match = sum(1 for c in m["conds"] if c["matched"])
+        head = (f"🎯 目前有 {n_match} 條條件完全符合" if n_match else "目前沒有條件完全符合，以下是最接近的")
+        c_cond = (f"<div class='c' style='grid-column:span 12'><div class='h'>Telegram 觸發條件比對（最接近的 {len(m['conds'])} 條／共 {m['cond_total']} 條）</div>"
+                  f"<div style='font-weight:700;margin-bottom:8px'>{head}</div>{crow}"
+                  f"<div class='sub'>比對規則與實際推送相同：條件裡的每個信號都要出現在最新一根，成交量標記、K 線形態有指定的也要相同。"
+                  f"目前模式：{mode_txt}。是否真的送出還要看 Telegram 開關、冷卻時間與重複去重。</div></div>")
+    else:
+        c_cond = ("<div class='c' style='grid-column:span 12'><div class='h'>Telegram 觸發條件比對</div>"
+                  "<div class='sub'>條件表是空的，不會觸發任何條件推送。請在下方「Telegram 觸發條件配置」或回測分頁加入條件。</div></div>")
+
     foot = ("<div style='grid-column:span 12' class='sub'>綜合判斷是 6 個面向各記 -1／0／+1 後加總的簡單規則，"
             "不是預測；勝率為目前載入資料的歷史統計。以上僅供參考，不構成投資建議。</div>")
-    return f"<div class='dbd'>{css}{c_price}{c_verdict}{c_fac}{c_sig}{c_lv}{c_best}{foot}</div>"
+    return f"<div class='dbd'>{css}{c_price}{c_verdict}{c_fac}{c_sig}{c_lv}{c_best}{c_cond}{foot}</div>"
 
 
 def _dashboard_spark(data: "pd.DataFrame", m: dict, n: int = 60):
@@ -3148,8 +3247,10 @@ def _dashboard_spark(data: "pd.DataFrame", m: dict, n: int = 60):
     return fig
 
 
-def _render_dashboard(ticker, data, dense_areas, sr_rows, px_chg, px_pct, interval, vix_hi, vix_lo):
-    m = _dashboard_model(data, dense_areas, sr_rows, vix_hi, vix_lo)
+def _render_dashboard(ticker, data, dense_areas, sr_rows, px_chg, px_pct, interval, vix_hi, vix_lo,
+                      tg_conds=None):
+    m = _dashboard_model(data, dense_areas, sr_rows, vix_hi, vix_lo, tg_conds,
+                         st.session_state.get("tg_match_mode", "first"))
     if m["price"] is None:
         return
     st.markdown(_dashboard_html(m, ticker, interval, px_chg, px_pct), unsafe_allow_html=True)
@@ -4427,7 +4528,7 @@ for tab_idx, ticker in enumerate(selected_tickers):
             sr_rows = _signal_winrate_rows(data, WR_CFG["primary"], WR_CFG["entry"], WR_CFG["cost_bp"])
             try:
                 _render_dashboard(ticker, data, dense_areas, sr_rows, px_chg, px_pct,
-                                  selected_interval, VIX_HIGH_TH, VIX_LOW_TH)
+                                  selected_interval, VIX_HIGH_TH, VIX_LOW_TH, tg_conds=_tk_conds)
             except Exception as _dash_err:
                 st.caption(f"（總覽 Dashboard 無法顯示：{_dash_err}）")
 
