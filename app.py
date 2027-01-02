@@ -4063,6 +4063,260 @@ with st.expander("⚡ 一鍵全部股票自動回測 & 更新 Telegram 條件表
             )
             st.balloons()
 
+# ═════════════════════════════════════════════════════════════════════════════
+#  🕯️📊 K 線 × 成交量 綜合分析（最近 n 根）
+#  每根 K 線依「漲跌方向、量比（成交量 ÷ 前 5 根均量）、實體／影線比例、在區間的位置」分成 10 種量價關係，
+#  再彙總成：量價判斷、上漲量佔比、CMF 資金流、量能趨勢、量價背離。純資料模型 _kv_analysis 可單獨測試。
+# ═════════════════════════════════════════════════════════════════════════════
+_KV_CLASS = {
+    # 名稱: (多空分數, 說明)
+    "價漲量增":   (+2, "價漲量增：買盤跟進，健康上漲"),
+    "價跌量縮":   (+1, "價跌量縮：賣壓減輕，下跌缺乏量"),
+    "放量長下影": (+1, "放量長下影線：盤中被砸低又被買回，有承接"),
+    "放量止跌":   (+1, "低位放量小實體：吸籌／換手，賣壓被消化"),
+    "放量震盪":   (0,  "放量但實體小、位置居中：多空換手，方向未明"),
+    "量價平淡":   (0,  "量價都不突出：觀望"),
+    "價漲量縮":   (-1, "價漲量縮：上漲缺乏量，追價意願弱"),
+    "放量長上影": (-1, "放量長上影線：盤中被拉高又被賣回，有賣壓"),
+    "放量滯漲":   (-1, "高位放量卻漲不動：出貨疑慮"),
+    "價跌量增":   (-2, "價跌量增：賣壓沉重，恐慌或出貨"),
+}
+
+
+def _kv_color(score: float) -> str:
+    return _DB_BULL if score > 0 else _DB_BEAR if score < 0 else _DB_NEUT
+
+
+def _kv_classify(ret, vr, body, upper, lower, pos) -> str:
+    """單根 K 線的量價分類（規則依序判斷）。vr 為 NaN 時視為量價平淡。"""
+    if vr is None or not np.isfinite(vr) or ret is None or not np.isfinite(ret):
+        return "量價平淡"
+    if vr >= 1.3 and lower >= 0.5:
+        return "放量長下影"
+    if vr >= 1.3 and upper >= 0.5:
+        return "放量長上影"
+    if vr >= 1.5 and body < 0.3:
+        return "放量滯漲" if pos > 0.7 else "放量止跌" if pos < 0.3 else "放量震盪"
+    if ret > 0 and vr >= 1.1:
+        return "價漲量增"
+    if ret > 0 and vr < 0.9:
+        return "價漲量縮"
+    if ret < 0 and vr >= 1.1:
+        return "價跌量增"
+    if ret < 0 and vr < 0.9:
+        return "價跌量縮"
+    return "量價平淡"
+
+
+def _kv_analysis(data: "pd.DataFrame", n: int = 20):
+    """回傳分析結果 dict；資料不足（< 10 根或缺欄位）回傳 None。只用已發生的數據。"""
+    need = ("Open", "High", "Low", "Close", "Volume")
+    if len(data) < 10 or any(c not in data.columns for c in need):
+        return None
+    d = data.copy()
+    # 量比：成交量 ÷ 前 5 根均量（不含本根）
+    base = d["前5均量"] if "前5均量" in d.columns else d["Volume"].rolling(5).mean().shift(1)
+    d["_vr"] = d["Volume"] / base.replace(0, np.nan)
+    # CMF(20)：Chaikin Money Flow，(收在區間的位置×2-1)×量 的 20 根合計 ÷ 量的 20 根合計
+    rng_ = (d["High"] - d["Low"]).replace(0, np.nan)
+    mfm = ((d["Close"] - d["Low"]) - (d["High"] - d["Close"])) / rng_
+    d["_cmf"] = (mfm.fillna(0) * d["Volume"]).rolling(20, min_periods=10).sum() / d["Volume"].rolling(20, min_periods=10).sum()
+    d["_ret"] = d["Close"].pct_change() * 100
+    w = d.tail(n).reset_index(drop=True)
+    lo, hi = float(w["Low"].min()), float(w["High"].max())
+    rows = []
+    for i, r in w.iterrows():
+        h_l = float(r["High"] - r["Low"])
+        if h_l > 0:
+            body = abs(r["Close"] - r["Open"]) / h_l
+            upper = (r["High"] - max(r["Open"], r["Close"])) / h_l
+            lower = (min(r["Open"], r["Close"]) - r["Low"]) / h_l
+        else:
+            body = upper = lower = 0.0
+        pos = (r["Close"] - lo) / (hi - lo) if hi > lo else 0.5
+        cls = _kv_classify(r["_ret"], r["_vr"], body, upper, lower, pos)
+        dt = r.get("Datetime")
+        label = (pd.Timestamp(dt).strftime("%m-%d %H:%M") if "Datetime" in w.columns and pd.notna(dt) else str(i))
+        if label.endswith(" 00:00"):
+            label = label[:-6]
+        rows.append({"label": label, "cls": cls, "score": _KV_CLASS[cls][0],
+                     "ret": float(r["_ret"]) if np.isfinite(r["_ret"]) else 0.0,
+                     "vr": float(r["_vr"]) if np.isfinite(r["_vr"]) else np.nan,
+                     "vol": float(r["Volume"]), "up": bool(r["_ret"] > 0) if np.isfinite(r["_ret"]) else False})
+    tot_vol = sum(x["vol"] for x in rows) or 1.0
+    up_vol = sum(x["vol"] for x in rows if x["up"])
+    dn_vol = sum(x["vol"] for x in rows if x["ret"] < 0)
+    # 上漲量佔「有方向的量」（平盤不計）；都沒有方向時視為 50%
+    up_share = up_vol / (up_vol + dn_vol) if (up_vol + dn_vol) > 0 else 0.5
+    n_up = sum(1 for x in rows if x["up"]); n_dn = sum(1 for x in rows if x["ret"] < 0)
+    cmf = float(w["_cmf"].iloc[-1]) if np.isfinite(w["_cmf"].iloc[-1]) else 0.0
+    vrs = [x["vr"] for x in rows if np.isfinite(x["vr"])]
+    vr5 = float(np.mean(vrs[-5:])) if vrs else np.nan
+    vr_prev = float(np.mean(vrs[:-5])) if len(vrs) > 5 else np.nan
+    # 量價背離：最新收盤創近 10 根新高（新低），但成交量明顯低於上一個高（低）點那根
+    div = None
+    if len(w) >= 11:
+        prev = w.iloc[-11:-1]
+        last = w.iloc[-1]
+        if last["Close"] >= prev["Close"].max():
+            j = prev["Close"].idxmax()
+            if last["Volume"] < 0.8 * prev.loc[j, "Volume"]:
+                div = ("bear", "收盤創近 10 根新高，但成交量比上一個高點少 20% 以上（價漲量縮背離）")
+        elif last["Close"] <= prev["Close"].min():
+            j = prev["Close"].idxmin()
+            if last["Volume"] < 0.8 * prev.loc[j, "Volume"]:
+                div = ("bull", "收盤創近 10 根新低，但成交量比上一個低點少 20% 以上（殺跌量縮，賣壓可能耗盡）")
+    bias_sum = sum(x["score"] for x in rows)
+    bias_last5 = sum(x["score"] for x in rows[-5:])
+    comp = [
+        ("上漲量佔比", int(np.clip(round((up_share - 0.5) * 4), -2, 2)), f"{up_share * 100:.0f}%（漲 {n_up} 根／跌 {n_dn} 根）"),
+        ("CMF 資金流", int(np.clip(round(cmf * 10), -2, 2)), f"{cmf:+.2f}（{'流入' if cmf > 0.05 else '流出' if cmf < -0.05 else '中性'}）"),
+        ("近 5 根量價", int(np.sign(bias_last5)), f"分數 {bias_last5:+d}"),
+        ("量價背離", 1 if (div and div[0] == "bull") else -1 if (div and div[0] == "bear") else 0,
+         div[1][:14] + "…" if div else "無"),
+    ]
+    total = sum(c[1] for c in comp)
+    if total >= 3:   verdict = "量價偏多"
+    elif total >= 1: verdict = "量價略偏多"
+    elif total <= -3: verdict = "量價偏空"
+    elif total <= -1: verdict = "量價略偏空"
+    else:            verdict = "量價中性"
+    # 各類別的成交量占比與根數
+    by = {}
+    for x in rows:
+        b = by.setdefault(x["cls"], {"vol": 0.0, "n": 0})
+        b["vol"] += x["vol"]; b["n"] += 1
+    return {"rows": rows, "up_share": up_share, "cmf": cmf, "vr5": vr5, "vr_prev": vr_prev, "div": div,
+            "bias_sum": bias_sum, "bias_last5": bias_last5, "comp": comp, "total": total,
+            "verdict": verdict, "vcolor": _kv_color(total), "by": by, "tot_vol": tot_vol,
+            "n_bars": len(rows), "last": rows[-1]}
+
+
+def _kv_points(m: dict) -> list:
+    L = m["last"]
+    pts = [f"**最新一根（{L['label']}）**：{_KV_CLASS[L['cls']][1]}"
+           f"（漲跌 {L['ret']:+.2f}%，量比 {L['vr']:.1f}×）" if np.isfinite(L["vr"]) else
+           f"**最新一根（{L['label']}）**：{_KV_CLASS[L['cls']][1]}（量比無資料）"]
+    pts.append(f"**量能結構**：近 {m['n_bars']} 根中，上漲日的成交量佔漲跌日總量的 {m['up_share'] * 100:.0f}%，"
+               + ("買方量能占優。" if m["up_share"] > 0.55 else "賣方量能占優。" if m["up_share"] < 0.45 else "多空量能接近。"))
+    pts.append(f"**資金流 CMF(20) = {m['cmf']:+.2f}**："
+               + ("收盤多落在區間上半部，資金淨流入。" if m["cmf"] > 0.05 else
+                  "收盤多落在區間下半部，資金淨流出。" if m["cmf"] < -0.05 else "接近 0，資金流向不明顯。"))
+    if np.isfinite(m["vr5"]) and np.isfinite(m["vr_prev"]):
+        tr = "放量" if m["vr5"] > m["vr_prev"] * 1.2 else "縮量" if m["vr5"] < m["vr_prev"] * 0.8 else "持平"
+        pts.append(f"**量能趨勢**：近 5 根平均量比 {m['vr5']:.1f}×，之前 {m['vr_prev']:.1f}×，整體{tr}。")
+    n_sh = sum(v["n"] for k, v in m["by"].items() if k in ("放量長下影", "放量長上影"))
+    pts.append("**量價背離**：" + (m["div"][1] + "。" if m["div"] else "目前沒有明顯的價量背離。")
+               + (f" 近 {m['n_bars']} 根出現 {n_sh} 次放量長影線，留意多空拉鋸。" if n_sh else ""))
+    pts.append(f"**結論：{m['verdict']}**（4 項指標加總 {m['total']:+d}／±8）。")
+    return pts
+
+
+def _kv_html(m: dict) -> str:
+    import html as _h
+    e = _h.escape
+    css = ("<style>.kv{margin:4px 0 10px 0;font-size:14px}"
+           ".kv .top{display:grid;grid-template-columns:1.1fr 2fr;gap:14px;margin-bottom:12px}"
+           ".kv .c{background:rgba(128,128,128,.09);border:1px solid rgba(128,128,128,.26);border-radius:16px;padding:14px 18px}"
+           ".kv .h{font-size:12px;letter-spacing:.06em;opacity:.65;margin-bottom:6px;font-weight:600}"
+           ".kv .big{font-size:30px;font-weight:800;line-height:1.15}"
+           ".kv .sub{opacity:.7;font-size:12.5px}"
+           ".kv .cm{display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px dashed rgba(128,128,128,.22)}"
+           ".kv .cm:last-child{border-bottom:none}.kv .dot{width:10px;height:10px;border-radius:50%;flex:none}"
+           ".kv .strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(62px,1fr));gap:4px}"
+           ".kv .cell{border-radius:9px;padding:5px 3px;text-align:center;border:1px solid}"
+           ".kv .cell b{display:block;font-size:12px}.kv .cell i{display:block;font-style:normal;font-size:10.5px;opacity:.75}"
+           "@media (max-width:800px){.kv .top{grid-template-columns:1fr}}</style>")
+    comps = ""
+    for name, sc, txt in m["comp"]:
+        comps += (f"<div class='cm'><span class='dot' style='background:{_kv_color(sc)}'></span>"
+                  f"<b style='width:86px;flex:none'>{e(name)}</b><span style='opacity:.85'>{e(txt)}</span></div>")
+    top = (f"<div class='top'><div class='c'><div class='h'>量價判斷</div>"
+           f"<div class='big' style='color:{m['vcolor']}'>{e(m['verdict'])}</div>"
+           f"<div class='sub'>4 項指標加總 {m['total']:+d} ／ ±8</div></div>"
+           f"<div class='c'><div class='h'>四項指標</div>{comps}</div></div>")
+    cells = ""
+    for i, x in enumerate(m["rows"]):
+        col = _kv_color(x["score"])
+        last = " box-shadow:0 0 0 2px " + col + ";" if i == len(m["rows"]) - 1 else ""
+        vr_t = f"{x['vr']:.1f}×" if np.isfinite(x["vr"]) else "—"
+        tip = f"{x['label']}｜{_KV_CLASS[x['cls']][1]}｜漲跌 {x['ret']:+.2f}%｜量比 {vr_t}"
+        cells += (f"<div class='cell' title='{e(tip)}' style='border-color:{col}99;background:{col}1c;{last}'>"
+                  f"<i>{e(x['label'][-5:] if ' ' not in x['label'] else x['label'][6:])}</i><b style='color:{col}'>{e(x['cls'])}</b>"
+                  f"<i>{vr_t}</i></div>")
+    strip = (f"<div class='c'><div class='h'>每根 K 線的量價關係（綠＝偏多、紅＝偏空、灰＝中性；外框＝最新一根；下方數字＝量比）</div>"
+             f"<div class='strip'>{cells}</div></div>")
+    return f"<div class='kv'>{css}{top}{strip}</div>"
+
+
+def _kv_figs(m: dict):
+    """回傳 (量價象限圖, 各類量價的成交量占比圖)。"""
+    rows = m["rows"]
+    xs = [x["ret"] for x in rows]; ys = [min(x["vr"], 4.0) if np.isfinite(x["vr"]) else 1.0 for x in rows]
+    cols = [_kv_color(x["score"]) for x in rows]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(color="rgba(150,150,150,.35)", width=1),
+                             hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(
+        x=xs[:-1], y=ys[:-1], mode="markers",
+        marker=dict(size=[9 + 3 * min(abs(x["score"]), 2) for x in rows[:-1]], color=cols[:-1],
+                    line=dict(width=1, color="rgba(255,255,255,.5)"), opacity=0.85),
+        text=[f"{x['label']}<br>{x['cls']}" for x in rows[:-1]],
+        hovertemplate="%{text}<br>漲跌 %{x:+.2f}%<br>量比 %{y:.2f}×<extra></extra>", showlegend=False))
+    fig.add_trace(go.Scatter(
+        x=[xs[-1]], y=[ys[-1]], mode="markers+text", text=["最新"], textposition="top center",
+        marker=dict(size=20, color=cols[-1], symbol="star", line=dict(width=2, color="white")),
+        hovertemplate=f"{rows[-1]['label']}<br>{rows[-1]['cls']}<br>漲跌 %{{x:+.2f}}%<br>量比 %{{y:.2f}}×<extra></extra>",
+        showlegend=False))
+    xm = max(1.0, max(abs(v) for v in xs) * 1.25)
+    fig.add_vline(x=0, line=dict(color="rgba(150,150,150,.6)", width=1))
+    fig.add_hline(y=1.0, line=dict(color="rgba(150,150,150,.6)", width=1, dash="dot"))
+    fig.add_hline(y=1.5, line=dict(color="rgba(150,150,150,.4)", width=1, dash="dot"),
+                  annotation_text="放量線 1.5×", annotation_position="top right")
+    for tx, ty, tt, c in ((0.98, 0.96, "價漲量增 ↗", _DB_BULL), (0.02, 0.96, "價跌量增 ↙", _DB_BEAR),
+                          (0.98, 0.04, "價漲量縮", _DB_NEUT), (0.02, 0.04, "價跌量縮", _DB_NEUT)):
+        fig.add_annotation(x=tx, y=ty, xref="paper", yref="paper", text=tt, showarrow=False,
+                           xanchor="right" if tx > 0.5 else "left", yanchor="top" if ty > 0.5 else "bottom",
+                           font=dict(size=12, color=c))
+    fig.update_layout(title=dict(text="量價象限圖（線＝時間順序）", font=dict(size=14)), height=380,
+                      margin=dict(l=10, r=40, t=44, b=36), template="plotly_dark",
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    fig.update_xaxes(title="當根漲跌幅（%）", range=[-xm, xm], zeroline=False, gridcolor="rgba(128,128,128,.12)")
+    fig.update_yaxes(title="量比（成交量÷前5根均量）", rangemode="tozero", gridcolor="rgba(128,128,128,.12)")
+
+    items = sorted(m["by"].items(), key=lambda kv: kv[1]["vol"])
+    fig2 = go.Figure(go.Bar(
+        y=[k for k, _ in items], x=[v["vol"] / m["tot_vol"] * 100 for _, v in items], orientation="h",
+        marker=dict(color=[_kv_color(_KV_CLASS[k][0]) for k, _ in items]),
+        text=[f"{v['vol'] / m['tot_vol'] * 100:.0f}%（{v['n']} 根）" for _, v in items], textposition="outside",
+        customdata=[_KV_CLASS[k][1] for k, _ in items],
+        hovertemplate="%{customdata}<br>佔成交量 %{x:.1f}%<extra></extra>"))
+    fig2.update_layout(title=dict(text="成交量落在哪種量價關係", font=dict(size=14)), height=380,
+                       margin=dict(l=10, r=60, t=44, b=36), template="plotly_dark",
+                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", showlegend=False)
+    fig2.update_xaxes(title="占近期總成交量（%）", gridcolor="rgba(128,128,128,.12)",
+                      range=[0, max(v["vol"] for v in m["by"].values()) / m["tot_vol"] * 100 * 1.35])
+    return fig, fig2
+
+
+def _render_kv_analysis(ticker: str, data: "pd.DataFrame", n: int = 20):
+    m = _kv_analysis(data, n)
+    if m is None:
+        st.info("數據不足，無法做 K 線 × 成交量分析。")
+        return
+    st.markdown(_kv_html(m), unsafe_allow_html=True)
+    f1, f2 = _kv_figs(m)
+    c1, c2 = st.columns([3, 2])
+    c1.plotly_chart(f1, use_container_width=True, key=f"kv_q_{ticker}", config={"displayModeBar": False})
+    c2.plotly_chart(f2, use_container_width=True, key=f"kv_b_{ticker}", config={"displayModeBar": False})
+    for p in _kv_points(m):
+        st.markdown(f"- {p}")
+    st.caption("分類規則：量比 = 成交量 ÷ 前 5 根均量；≥1.3 且長影線（佔全幅 50% 以上）→ 放量長影線；"
+               "≥1.5 且實體 <30% → 放量滯漲（區間高位）／放量止跌（低位）／放量震盪；"
+               "其餘依漲跌與量比 ≥1.1（增）／<0.9（縮）分為價漲量增、價漲量縮、價跌量增、價跌量縮。"
+               "這是量價的經驗規則，不是預測；樣本只有最近 20 根，請搭配上方信號與勝率一起看。")
+
+
 # ── 歷史資料圖像化總覽 ────────────────────────────────────────────────────────
 def _signal_side(sig: str) -> int:
     """+1 看漲、-1 看跌、0 無方向（✅ 量價、🔥 關鍵轉折）。"""
@@ -4692,6 +4946,13 @@ for tab_idx, ticker in enumerate(selected_tickers):
                     st.markdown(f"- {_p}")
                 st.plotly_chart(_ov_fig, use_container_width=True, key=f"hist_overview_{ticker}")
                 st.caption("綠 = 上漲／看漲，紅 = 下跌／看跌；信號只代表單一條件，滑鼠移到標記上可看到信號名稱。")
+
+            # ── K 線 × 成交量 綜合分析 ─────────────────────────────────────
+            st.subheader(f"🕯️📊 {ticker} K 線 × 成交量 綜合分析（最近 20 筆）")
+            try:
+                _render_kv_analysis(ticker, data, 20)
+            except Exception as _kv_err:
+                st.caption(f"（K 線 × 成交量分析無法顯示：{_kv_err}）")
 
             # ── Percentile table ───────────────────────────────────────────────
             with st.expander(f"📊 前 {PERCENTILE_TH}% 數據範圍"):
